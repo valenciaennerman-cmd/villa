@@ -2,12 +2,14 @@
 #pragma once
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include "lru.hpp"
 #include "platform_io.hpp"
 #include "single_flight.hpp"
 #include "memory_cache.hpp"
@@ -19,14 +21,85 @@ struct ChunkLoad {
     ChunkPtr whole;
     std::vector<DecodedChannel> channels;
     std::shared_ptr<MemoryCache> cache;
-    // Remote sharded revision provenance for full-read consistency across SingleFlight joins.
-    bool from_remote_shard=false;
-    bool shard_exists=true;
-    std::string shard_path;
-    std::string shard_etag;
-    std::string shard_modified;
-    std::uint64_t shard_total=0;
-    std::uint64_t shard_index_hash=0;
+    // Immutable remote-shard revision provenance for full-read consistency across SingleFlight joins.
+    ProvenancePtr provenance;
+    // True when this load was fulfilled from an unprovenanced cache entry (e.g. a disk file
+    // published by a separate process) rather than a remote shard or provenanced cache entry.
+    bool from_unprovenanced_cache=false;
+};
+
+// Bounded, fork-safe process-local registry mapping published disk-cache file identities
+// (device, inode, size, mtime, shard_path, chunk_key, is_missing) to their immutable
+// remote-shard provenance. Entries are recorded from the temporary file descriptor before
+// atomic rename so readers opening the published file can verify provenance against the
+// exact same open descriptor without TOCTOU races or persistent cache-format changes.
+class DiskProvenanceRegistry {
+    struct Entry {
+        std::int64_t size = 0;
+        platform::FileTime modified{};
+        std::string shard_path;
+        std::string chunk_key;
+        bool is_missing = false;
+        ProvenancePtr provenance;
+    };
+    static constexpr std::size_t kMaxEntries = 8192;
+
+    static std::string make_key(std::uint64_t device, std::uint64_t inode)
+    {
+        std::string key(16, '\0');
+        std::memcpy(key.data(), &device, 8);
+        std::memcpy(key.data() + 8, &inode, 8);
+        return key;
+    }
+
+    long pid_ = platform::process_id();
+    std::mutex mutex_;
+    Lru<Entry> entries_{kMaxEntries};
+
+public:
+    static DiskProvenanceRegistry& instance()
+    {
+        static std::atomic<DiskProvenanceRegistry*> current{new DiskProvenanceRegistry};
+        auto* reg = current.load(std::memory_order_acquire);
+        if (reg->pid_ == platform::process_id())
+            return *reg;
+        auto* fresh = new DiskProvenanceRegistry;
+        if (current.compare_exchange_strong(reg, fresh, std::memory_order_acq_rel))
+            return *fresh;
+        delete fresh;
+        return *reg;
+    }
+
+    void record(const platform::FileStat& st, std::string shard_path, std::string chunk_key,
+                bool is_missing, ProvenancePtr provenance)
+    {
+        if (st.inode == 0 || !provenance || !provenance->valid)
+            return;
+        auto key = make_key(st.device, st.inode);
+        std::lock_guard lock(mutex_);
+        entries_.put(key, Entry{st.size, st.modified, std::move(shard_path), std::move(chunk_key),
+                                is_missing, std::move(provenance)}, 1);
+    }
+
+    ProvenancePtr lookup(const platform::FileStat& st, const std::string& shard_path,
+                         const std::string& chunk_key, bool is_missing)
+    {
+        if (st.inode == 0)
+            return {};
+        auto key = make_key(st.device, st.inode);
+        std::lock_guard lock(mutex_);
+        const auto* rec = entries_.get(key);
+        if (!rec)
+            return {};
+        if (rec->size != st.size ||
+            rec->modified.seconds != st.modified.seconds ||
+            rec->modified.nanoseconds != st.modified.nanoseconds ||
+            rec->is_missing != is_missing ||
+            rec->chunk_key != chunk_key ||
+            rec->shard_path != shard_path)
+            return {};
+        return rec->provenance;
+    }
 };
 struct ChannelPolicy {
     std::atomic<bool> enabled{false};

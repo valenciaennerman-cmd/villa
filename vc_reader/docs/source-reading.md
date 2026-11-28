@@ -51,22 +51,30 @@ decoding and disk cache entries, and isolates per-chunk failures so healthy
 chunks remain available to concurrent callers and subsequent cached reads. A
 plan admits at most 16 chunks at a time and a merged request never exceeds
 512 KiB or crosses an unrequested gap. Within one read or `read_many` call, a
-per-read session pins each touched remote shard's revision across all ranges,
-16-chunk windows, and joined in-flight claims: a stale retained index may
-refresh at most once before any chunk or missing marker of that shard is
-committed (sibling workers observing `HTTP 412` on that same superseded index
-share the completed refresh), and any incompatible shard replacement after
-commitment raises rather than returning mixed-revision chunks or persisting
-contradictory offline cache entries. Full byte-level revision consistency across
+per-read session pins each touched remote shard's lightweight revision
+provenance across all ranges, 16-chunk windows, joined in-flight claims, and
+concurrent cache publications without retaining full shard index buffers past
+the 8 MiB index LRU: an evicted index is reacquired on demand and verified
+against the pinned provenance, a stale retained index may refresh at most once
+before any chunk or missing marker of that shard is committed (sibling workers
+observing `HTTP 412` on that same superseded index share the completed refresh),
+and any incompatible shard replacement after commitment raises rather than
+returning mixed-revision chunks or persisting contradictory offline cache
+entries. Pre-existing memory, write-behind, and disk cache entries present
+before the read begins remain trusted without remote revalidation; compatible
+cache entries and missing markers published during an active read remain usable
+after atomic provenance verification on the same entry or open file descriptor,
+while incompatible or unprovenanced during-session publications cannot bypass
+the read's shard revision check. Full byte-level revision consistency across
 ranges and windows requires strong ETags (enforced via `If-Match`); when a
 server provides only a weak ETag or omits `ETag`, the reader disables range
-merging and cross-visit index retention, revalidates the shard index across
-windows, and checks `ETag`, `Last-Modified`, object length, and shard index
-bytes, but weaker validators, lengths, and index hashes cannot conclusively
-prove byte identity against same-size in-place payload overwrites whose
-validator and index remain unchanged. (Pre-existing entries already present in
-memory or disk caches from earlier reads remain trusted without remote
-revalidation.) An HTTP 416 on
+merging and cross-visit index retention, checks `ETag`, `Last-Modified`, object
+length, and `404` on every payload range, and revalidates the shard index across
+shard switches and every 16 chunk uses (bounded traffic on single-shard
+non-batched reads), checking `ETag`, `Last-Modified`, object length, and shard
+index hash/bytes—weaker validators, lengths, and index hashes cannot
+conclusively prove byte identity against same-size in-place payload overwrites
+whose validator and index remain unchanged within a window. An HTTP 416 on
 a merged range falls back to individual ranges for the same shard version.
 Cancelable, cache-only, streaming and selective-channel reads keep their
 regular chunk path. A reused index from another shard visit requires a strong

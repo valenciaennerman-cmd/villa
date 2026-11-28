@@ -207,6 +207,7 @@ public:
     struct Mapping {
         const std::uint8_t* data = nullptr;
         std::size_t size = 0;
+        platform::FileStat stat{};
         ~Mapping() { if (data) platform::unmap(data, size); }
     };
     using MappingPtr = std::shared_ptr<const Mapping>;
@@ -229,6 +230,7 @@ public:
             throw std::system_error(errno, std::generic_category(), "stat " + path);
         auto m = std::make_shared<Mapping>();
         m->size = static_cast<std::size_t>(st.size);
+        m->stat = st;
         if (m->size) {
             m->data = platform::map_read(f.fd(), m->size);
             if (!m->data)
@@ -236,6 +238,37 @@ public:
         }
         std::lock_guard lock(mutex_);
         if (const auto* value = entries_.get(path)) return *value;
+        entries_.put(path, m, 1);
+        fresh = true;
+        return m;
+    }
+
+    // Maps an already-opened, stat-verified descriptor without reopening `path`.
+    MappingPtr get_from_fd(const std::string& path, int fd, const platform::FileStat& st, bool& fresh)
+    {
+        fresh = false;
+        auto same_stat = [&](const Mapping& existing) {
+            return existing.stat.device == st.device && existing.stat.inode == st.inode &&
+                   existing.stat.size == st.size &&
+                   existing.stat.modified.seconds == st.modified.seconds &&
+                   existing.stat.modified.nanoseconds == st.modified.nanoseconds;
+        };
+        {
+            std::lock_guard lock(mutex_);
+            if (const auto* value = entries_.get(path); value && same_stat(**value))
+                return *value;
+        }
+        auto m = std::make_shared<Mapping>();
+        m->size = static_cast<std::size_t>(st.size);
+        m->stat = st;
+        if (m->size) {
+            m->data = platform::map_read(fd, m->size);
+            if (!m->data)
+                throw std::system_error(errno, std::generic_category(), "mmap " + path);
+        }
+        std::lock_guard lock(mutex_);
+        if (const auto* value = entries_.get(path); value && same_stat(**value))
+            return *value;
         entries_.put(path, m, 1);
         fresh = true;
         return m;

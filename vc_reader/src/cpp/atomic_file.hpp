@@ -80,10 +80,16 @@ private:
     int fd_ = -1;
 };
 
-inline void atomic_write(const std::string& path, const std::uint8_t* data, std::size_t n)
+inline void atomic_write(const std::string& path, const std::uint8_t* data, std::size_t n,
+                         const std::function<void(const platform::FileStat&)>& before_publish = {})
 {
     AtomicFile file(path);
     file.write(data, n);
+    if (before_publish) {
+        platform::FileStat st;
+        if (platform::fstat(file.fd(), st) == 0)
+            before_publish(st);
+    }
     file.publish();
 }
 

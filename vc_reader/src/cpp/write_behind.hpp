@@ -43,11 +43,19 @@ public:
     WriteBehind(const WriteBehind&) = delete;
     WriteBehind& operator=(const WriteBehind&) = delete;
 
+    struct PendingEntry {
+        bool found = false;
+        ChunkPtr chunk;
+        std::uint64_t generation = 0;
+        ProvenancePtr provenance;
+    };
+
     // Queues `write` for `key`; until it has run, pending(key) returns `visible`
     // (nullptr: the chunk is known to be missing). When the byte budget is full,
     // `wait` blocks until there is room; otherwise the write is dropped and false
     // returned, so reads never run at the disk write rate.
-    bool submit(const std::string& key, ChunkPtr visible, std::size_t bytes, std::function<void()> write, bool wait)
+    bool submit(const std::string& key, ChunkPtr visible, std::size_t bytes, std::function<void()> write, bool wait,
+                ProvenancePtr provenance = {})
     {
         std::unique_lock lock(mutex_);
         const auto room = [&] { return queued_bytes_ == 0 || queued_bytes_ + bytes <= max_bytes_; };
@@ -56,7 +64,7 @@ public:
         else if (!room())
             return false;
         const std::uint64_t gen = ++generation_;
-        visible_[key] = {std::move(visible), gen};
+        visible_[key] = VisibleRecord{std::move(visible), gen, std::move(provenance)};
         queue_.push_back(Item{key, gen, bytes, std::move(write)});
         queued_bytes_ += bytes;
         ++outstanding_;
@@ -67,11 +75,23 @@ public:
     // (true, chunk) if `key` has a write queued or running.
     std::pair<bool, ChunkPtr> pending(const std::string& key)
     {
+        auto entry = pending_entry(key);
+        return {entry.found, std::move(entry.chunk)};
+    }
+
+    PendingEntry pending_entry(const std::string& key)
+    {
         std::lock_guard lock(mutex_);
         auto it = visible_.find(key);
         if (it == visible_.end())
-            return {false, nullptr};
-        return {true, it->second.first};
+            return {};
+        return {true, it->second.chunk, it->second.generation, it->second.provenance};
+    }
+
+    std::uint64_t current_generation()
+    {
+        std::lock_guard lock(mutex_);
+        return generation_;
     }
 
     // Waits until every write submitted so far has run.
@@ -120,7 +140,7 @@ private:
             {
                 std::lock_guard lock(mutex_);
                 auto it = visible_.find(item.key);
-                if (it != visible_.end() && it->second.second == item.generation)
+                if (it != visible_.end() && it->second.generation == item.generation)
                     visible_.erase(it);
                 queued_bytes_ -= item.bytes;
                 --outstanding_;
@@ -130,13 +150,19 @@ private:
         }
     }
 
+    struct VisibleRecord {
+        ChunkPtr chunk;
+        std::uint64_t generation = 0;
+        ProvenancePtr provenance;
+    };
+
     std::size_t max_bytes_;
     std::size_t queued_bytes_ = 0;
     std::size_t outstanding_ = 0;
     std::uint64_t generation_ = 0;
     bool stopping_ = false;
     std::deque<Item> queue_;
-    std::unordered_map<std::string, std::pair<ChunkPtr, std::uint64_t>> visible_;
+    std::unordered_map<std::string, VisibleRecord> visible_;
     std::mutex mutex_;
     std::condition_variable cv_, room_, idle_;
     std::vector<std::thread> workers_;

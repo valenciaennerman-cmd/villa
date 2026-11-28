@@ -6,8 +6,12 @@ import ctypes.util
 import hashlib
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import pickle
+import struct
+import subprocess
+import sys
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -1999,6 +2003,917 @@ class V3RemoteTests(RemoteFixtureCase):
                     ('bytes=-324', None),
                     ('bytes=4-11', v2_tag3), ('bytes=4-7', v2_tag3), ('bytes=8-11', v2_tag3),
                 ])
+
+        self.server.request_hook = None
+
+    def test_concurrent_cache_publication_revision_consistency(self):
+        # 1. Shared MemoryCache, shared raw disk cache (slab & mmap), and separate-process
+        #    disk-cache writers publishing chunk 17 from rev B while Window 1 holds rev A
+        #    must all reject the mixed revision rather than returning 16 chunks of A + 1 of B.
+        for mode in ('memory_cache', 'raw_disk_slab', 'raw_disk_mmap', 'cross_process_slab', 'cross_process_mmap'):
+            with self.subTest(case=f'incompatible_publication_{mode}'):
+                name = f'b9-incompat-{mode}'
+                v1_data = np.full((20, 1, 4), 11, dtype=np.uint8)
+                v2_data = np.full((20, 1, 4), 22, dtype=np.uint8)
+                write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+                write_custom_shard_array(self.root / (name + '-v2'), v2_data, (1, 1, 4), (20, 1, 4))
+                shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+                shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+                etag_v1 = '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+                win1_seen = threading.Event()
+                release_win1 = threading.Event()
+
+                def hook(handler):
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    if rng == 'bytes=0-63' and not win1_seen.is_set():
+                        win1_seen.set()
+                        release_win1.wait(10)
+                        handler.send_response(206)
+                        handler.send_header('ETag', etag_v1)
+                        handler.send_header('Content-Range', f'bytes 0-63/{len(shard_v1)}')
+                        handler.send_header('Content-Length', '64')
+                        handler.end_headers()
+                        handler.wfile.write(shard_v1[:64])
+                        return True
+                    return False
+
+                mc = MemoryCache(4 << 20) if mode == 'memory_cache' else None
+                cache_dir = None if mode == 'memory_cache' else (self.cache / f'b9-{mode}')
+                read_mode = 'mmap' if mode.endswith('mmap') else 'slab'
+                sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+                url = self.url + '/' + name
+                self.server.request_hook = hook
+                try:
+                    with ThreadPoolExecutor(1) as ex:
+                        def run_r1():
+                            with ZarrReader.open(url, cache_dir=cache_dir, threads=1,
+                                                 memory_cache=mc, read_mode=read_mode) as r1:
+                                return r1.read_many(sels)
+                        fut = ex.submit(run_r1)
+                        self.assertTrue(win1_seen.wait(10))
+                        (self.root / name / 'c/0/0/0').write_bytes(shard_v2)
+                        if mode.startswith('cross_process'):
+                            code = (
+                                "from vc_reader.reader import ZarrReader; "
+                                f"r = ZarrReader.open({url!r}, cache_dir={str(cache_dir)!r}, threads=1, "
+                                f"memory_cache=None, read_mode={read_mode!r}); "
+                                "v = int(r[16, 0, 0]); r.close(); print(v)"
+                            )
+                            out = subprocess.check_output(
+                                [sys.executable, '-c', code], env=os.environ.copy(), text=True, timeout=15
+                            ).strip()
+                            self.assertEqual(int(out), 22)
+                        else:
+                            with ZarrReader.open(url, cache_dir=cache_dir, threads=1,
+                                                 memory_cache=mc, read_mode=read_mode) as r2:
+                                self.assertEqual(int(r2[16, 0, 0]), 22)
+                        release_win1.set()
+                        with self.assertRaisesRegex(RuntimeError, 'changed|412'):
+                            fut.result(timeout=15)
+                finally:
+                    release_win1.set()
+                    self.server.request_hook = None
+
+        # 2. Compatible cache entries published during the session remain usable even if later
+        #    HTTP requests for those chunks would fail (MemoryCache + raw disk slab & mmap).
+        for mode in ('memory_cache', 'raw_disk_slab', 'raw_disk_mmap'):
+            with self.subTest(case=f'compatible_publication_usable_{mode}'):
+                name = f'b9-compat-{mode}'
+                v1_data = np.full((20, 1, 4), 11, dtype=np.uint8)
+                write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+                win1_seen = threading.Event()
+                release_win1 = threading.Event()
+                fail_chunk16 = threading.Event()
+                chunk16_http_after_fail = 0
+
+                def hook_compat(handler):
+                    nonlocal chunk16_http_after_fail
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    if rng == 'bytes=0-63' and not win1_seen.is_set():
+                        win1_seen.set()
+                        release_win1.wait(10)
+                        return False
+                    if fail_chunk16.is_set() and rng == 'bytes=64-67':
+                        chunk16_http_after_fail += 1
+                        handler.send_error(500)
+                        return True
+                    return False
+
+                mc = MemoryCache(4 << 20) if mode == 'memory_cache' else None
+                cache_dir = None if mode == 'memory_cache' else (self.cache / f'b9-compat-{mode}')
+                read_mode = 'mmap' if mode.endswith('mmap') else 'slab'
+                sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+                url = self.url + '/' + name
+                self.server.request_hook = hook_compat
+                try:
+                    with ThreadPoolExecutor(1) as ex:
+                        def run_r1():
+                            with ZarrReader.open(url, cache_dir=cache_dir, threads=1,
+                                                 memory_cache=mc, read_mode=read_mode) as r1:
+                                return r1.read_many(sels)
+                        fut = ex.submit(run_r1)
+                        self.assertTrue(win1_seen.wait(10))
+                        with ZarrReader.open(url, cache_dir=cache_dir, threads=1,
+                                             memory_cache=mc, read_mode=read_mode) as r2:
+                            self.assertEqual(int(r2[16, 0, 0]), 11)
+                        fail_chunk16.set()
+                        release_win1.set()
+                        blocks = fut.result(timeout=15)
+                        self.assertEqual([int(b[0, 0, 0]) for b in blocks], [11] * 17)
+                        self.assertEqual(chunk16_http_after_fail, 0)
+                finally:
+                    release_win1.set()
+                    self.server.request_hook = None
+
+        # 3. Missing markers published during the read: rejected when incompatible (MemoryCache,
+        #    same-process disk, cross-process disk), and usable when compatible.
+        for mode in ('memory_cache', 'raw_disk', 'cross_process_disk'):
+            with self.subTest(case=f'missing_marker_incompatible_{mode}'):
+                name = f'b9-miss-incompat-{mode}'
+                v1_data = np.full((20, 1, 4), 11, dtype=np.uint8)
+                write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+                write_custom_shard_array(
+                    self.root / (name + '-v2'), v1_data, (1, 1, 4), (20, 1, 4),
+                    missing_chunks=[(16, 0, 0)],
+                )
+                shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+                shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+                etag_v1 = '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+                win1_seen = threading.Event()
+                release_win1 = threading.Event()
+
+                def hook_miss(handler):
+                    if handler.path == f'/{name}/c/0/0/0' and handler.headers.get('Range') == 'bytes=0-63' and not win1_seen.is_set():
+                        win1_seen.set()
+                        release_win1.wait(10)
+                        handler.send_response(206)
+                        handler.send_header('ETag', etag_v1)
+                        handler.send_header('Content-Range', f'bytes 0-63/{len(shard_v1)}')
+                        handler.send_header('Content-Length', '64')
+                        handler.end_headers()
+                        handler.wfile.write(shard_v1[:64])
+                        return True
+                    return False
+
+                mc = MemoryCache(4 << 20) if mode == 'memory_cache' else None
+                cache_dir = None if mode == 'memory_cache' else (self.cache / f'b9-miss-{mode}')
+                url = self.url + '/' + name
+                sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+                self.server.request_hook = hook_miss
+                try:
+                    with ThreadPoolExecutor(1) as ex:
+                        fut = ex.submit(lambda: ZarrReader.open(url, cache_dir=cache_dir, threads=1, memory_cache=mc).read_many(sels))
+                        self.assertTrue(win1_seen.wait(10))
+                        (self.root / name / 'c/0/0/0').write_bytes(shard_v2)
+                        if mode == 'cross_process_disk':
+                            code = (
+                                "from vc_reader.reader import ZarrReader; "
+                                f"r = ZarrReader.open({url!r}, cache_dir={str(cache_dir)!r}, threads=1, memory_cache=None); "
+                                "v = int(r[16, 0, 0]); r.close(); print(v)"
+                            )
+                            self.assertEqual(int(subprocess.check_output([sys.executable, '-c', code], env=os.environ.copy(), text=True, timeout=15).strip()), 7)
+                        else:
+                            with ZarrReader.open(url, cache_dir=cache_dir, threads=1, memory_cache=mc) as r2:
+                                self.assertEqual(int(r2[16, 0, 0]), 7)
+                        release_win1.set()
+                        with self.assertRaisesRegex(RuntimeError, 'changed|412'):
+                            fut.result(timeout=15)
+                finally:
+                    release_win1.set()
+                    self.server.request_hook = None
+
+        for mode in ('memory_cache', 'raw_disk'):
+            with self.subTest(case=f'missing_marker_compatible_{mode}'):
+                name = f'b9-miss-compat-{mode}'
+                v1_data = np.full((20, 1, 4), 11, dtype=np.uint8)
+                write_custom_shard_array(
+                    self.root / name, v1_data, (1, 1, 4), (20, 1, 4),
+                    missing_chunks=[(16, 0, 0)],
+                )
+                win1_seen = threading.Event()
+                release_win1 = threading.Event()
+                fail_suffix = threading.Event()
+
+                def hook_miss_ok(handler):
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    if rng == 'bytes=0-63' and not win1_seen.is_set():
+                        win1_seen.set()
+                        release_win1.wait(10)
+                        return False
+                    if fail_suffix.is_set() and rng.startswith('bytes=-'):
+                        handler.send_error(500)
+                        return True
+                    return False
+
+                mc = MemoryCache(4 << 20) if mode == 'memory_cache' else None
+                cache_dir = None if mode == 'memory_cache' else (self.cache / f'b9-miss-ok-{mode}')
+                url = self.url + '/' + name
+                sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+                self.server.request_hook = hook_miss_ok
+                try:
+                    with ThreadPoolExecutor(1) as ex:
+                        def run_r1():
+                            with ZarrReader.open(url, cache_dir=cache_dir, threads=1, memory_cache=mc) as r1:
+                                return r1.read_many(sels)
+                        fut = ex.submit(run_r1)
+                        self.assertTrue(win1_seen.wait(10))
+                        with ZarrReader.open(url, cache_dir=cache_dir, threads=1, memory_cache=mc) as r2:
+                            self.assertEqual(int(r2[16, 0, 0]), 7)
+                        fail_suffix.set()
+                        release_win1.set()
+                        blocks = fut.result(timeout=15)
+                        self.assertEqual([int(b[0, 0, 0]) for b in blocks], [11] * 16 + [7])
+                finally:
+                    release_win1.set()
+                    self.server.request_hook = None
+
+        # 4. Joined SingleFlight failure in Window 1 must stop before fetching Window 2;
+        #    joined SingleFlight compatible success in Window 1 completes cleanly.
+        with self.subTest(case='joined_singleflight_failure_stops_later_windows'):
+            name = 'b9-joined-sf-fail'
+            v1_data = np.full((20, 1, 4), 15, dtype=np.uint8)
+            write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+            r2_entered = threading.Event()
+            win1_other_seen = threading.Event()
+            release_r2 = threading.Event()
+            win2_reqs = 0
+
+            def hook_sf_fail(handler):
+                nonlocal win2_reqs
+                if handler.path != f'/{name}/c/0/0/0':
+                    return False
+                rng = handler.headers.get('Range') or ''
+                if rng == 'bytes=0-3':
+                    r2_entered.set()
+                    release_r2.wait(10)
+                    handler.send_error(403)
+                    return True
+                if rng == 'bytes=4-63':
+                    win1_other_seen.set()
+                if rng == 'bytes=64-67':
+                    win2_reqs += 1
+                return False
+
+            url = self.url + '/' + name
+            sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+            self.server.request_hook = hook_sf_fail
+            try:
+                with ZarrReader.open(url, threads=1, memory_cache=None) as r1, \
+                     ZarrReader.open(url, threads=1, memory_cache=None) as r2:
+                    with ThreadPoolExecutor(2) as ex:
+                        f2 = ex.submit(lambda: r2[0, 0, 0])
+                        self.assertTrue(r2_entered.wait(10))
+                        f1 = ex.submit(lambda: r1.read_many(sels))
+                        self.assertTrue(win1_other_seen.wait(10))
+                        release_r2.set()
+                        with self.assertRaises((RuntimeError, PermissionError)):
+                            f2.result(timeout=10)
+                        with self.assertRaises((RuntimeError, PermissionError)):
+                            f1.result(timeout=10)
+                self.assertEqual(win2_reqs, 0)
+            finally:
+                release_r2.set()
+                self.server.request_hook = None
+
+        with self.subTest(case='joined_singleflight_compatible_success'):
+            name = 'b9-joined-sf-ok'
+            v1_data = np.full((20, 1, 4), 19, dtype=np.uint8)
+            write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+            r2_entered = threading.Event()
+            win1_other_seen = threading.Event()
+            release_r2 = threading.Event()
+
+            def hook_sf_ok(handler):
+                if handler.path == f'/{name}/c/0/0/0':
+                    rng = handler.headers.get('Range') or ''
+                    if rng == 'bytes=0-3':
+                        r2_entered.set()
+                        release_r2.wait(10)
+                    elif rng == 'bytes=4-63':
+                        win1_other_seen.set()
+                return False
+
+            url = self.url + '/' + name
+            sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+            self.server.request_hook = hook_sf_ok
+            try:
+                with ZarrReader.open(url, threads=1, memory_cache=None) as r1, \
+                     ZarrReader.open(url, threads=1, memory_cache=None) as r2:
+                    with ThreadPoolExecutor(2) as ex:
+                        f2 = ex.submit(lambda: r2[0, 0, 0])
+                        self.assertTrue(r2_entered.wait(10))
+                        f1 = ex.submit(lambda: r1.read_many(sels))
+                        self.assertTrue(win1_other_seen.wait(10))
+                        release_r2.set()
+                        self.assertEqual(int(f2.result(timeout=10)), 19)
+                        blocks = f1.result(timeout=10)
+                        self.assertEqual([int(b[0, 0, 0]) for b in blocks], [19] * 17)
+            finally:
+                release_r2.set()
+                self.server.request_hook = None
+
+        with self.subTest(case='joined_singleflight_incompatible_rejected_without_poisoning_owner'):
+            name = 'b9-joined-sf-incompat'
+            v1_data = np.full((20, 1, 4), 11, dtype=np.uint8)
+            v2_data = np.full((20, 1, 4), 22, dtype=np.uint8)
+            write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+            write_custom_shard_array(self.root / (name + '-v2'), v2_data, (1, 1, 4), (20, 1, 4))
+            shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+            shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+            etag_v1 = '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+            win1_seen = threading.Event()
+            release_win1 = threading.Event()
+            r2_chunk16_seen = threading.Event()
+            release_r2_chunk16 = threading.Event()
+
+            def hook_sf_incompat(handler):
+                if handler.path != f'/{name}/c/0/0/0':
+                    return False
+                rng = handler.headers.get('Range') or ''
+                if rng == 'bytes=0-63' and not win1_seen.is_set():
+                    win1_seen.set()
+                    release_win1.wait(10)
+                    handler.send_response(206)
+                    handler.send_header('ETag', etag_v1)
+                    handler.send_header('Content-Range', f'bytes 0-63/{len(shard_v1)}')
+                    handler.send_header('Content-Length', '64')
+                    handler.end_headers()
+                    handler.wfile.write(shard_v1[:64])
+                    return True
+                if rng == 'bytes=64-67' and not r2_chunk16_seen.is_set():
+                    r2_chunk16_seen.set()
+                    release_r2_chunk16.wait(10)
+                return False
+
+            url = self.url + '/' + name
+            sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+            self.server.request_hook = hook_sf_incompat
+            try:
+                with ZarrReader.open(url, threads=1, memory_cache=None) as r1, \
+                     ZarrReader.open(url, threads=1, memory_cache=None) as r2:
+                    with ThreadPoolExecutor(2) as ex:
+                        f1 = ex.submit(lambda: r1.read_many(sels))
+                        self.assertTrue(win1_seen.wait(10))
+                        (self.root / name / 'c/0/0/0').write_bytes(shard_v2)
+                        f2 = ex.submit(lambda: r2[16, 0, 0])
+                        self.assertTrue(r2_chunk16_seen.wait(10))
+                        # Release r1's Window 1 so r1 enters Window 2 and joins r2's active SingleFlight claim.
+                        release_win1.set()
+                        threading.Event().wait(0.1)
+                        release_r2_chunk16.set()
+                        # Owner r2 sees rev B cleanly; waiter r1 rejects rev B against pinned rev A.
+                        self.assertEqual(int(f2.result(timeout=10)), 22)
+                        with self.assertRaisesRegex(RuntimeError, 'changed|412'):
+                            f1.result(timeout=10)
+            finally:
+                release_win1.set()
+                release_r2_chunk16.set()
+                self.server.request_hook = None
+
+        # 5. Pre-existing cache entries and offline reads preserve documented semantics.
+        with self.subTest(case='preexisting_cache_and_offline_semantics'):
+            name = 'b9-preexisting-offline'
+            v1_data = np.full((20, 1, 4), 11, dtype=np.uint8)
+            v2_data = np.full((20, 1, 4), 22, dtype=np.uint8)
+            write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+            write_custom_shard_array(self.root / (name + '-v2'), v2_data, (1, 1, 4), (20, 1, 4))
+            shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+            cache_dir = self.cache / 'b9-preexisting-disk'
+            url = self.url + '/' + name
+            # Pre-populate chunk 16 from rev B BEFORE read_many starts.
+            (self.root / name / 'c/0/0/0').write_bytes(shard_v2)
+            with ZarrReader.open(url, cache_dir=cache_dir, threads=1, memory_cache=None) as seed_r:
+                self.assertEqual(int(seed_r[16, 0, 0]), 22)
+            # Restore rev A on server; pre-existing disk chunk 16 remains trusted without remote revalidation.
+            write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+            sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+            with ZarrReader.open(url, cache_dir=cache_dir, threads=1, memory_cache=None) as r1:
+                blocks = r1.read_many(sels)
+                self.assertEqual([int(b[0, 0, 0]) for b in blocks], [11] * 16 + [22])
+            before = dict(self.counts)
+            with ZarrReader.open(url, cache_dir=cache_dir, offline=True, threads=1, memory_cache=None) as off_r:
+                blocks_off = off_r.read_many(sels)
+                self.assertEqual([int(b[0, 0, 0]) for b in blocks_off], [11] * 16 + [22])
+                self.assertEqual(off_r.stats()['remote_fetches'], 0)
+            self.assertEqual(before, self.counts)
+
+        # 6. Cache replacement between lookup and consumption (MemoryCache & raw disk cache):
+        #    concurrent writer flipping chunk 16 between rev A and rev B must never let a cold
+        #    read_many observe mixed-revision output.
+        for mode in ('memory_cache', 'raw_disk_slab', 'raw_disk_mmap'):
+            with self.subTest(case=f'replacement_race_atomic_{mode}'):
+                name = f'b9-race-{mode}'
+                v1_data = np.full((20, 1, 4), 11, dtype=np.uint8)
+                v2_data = np.full((20, 1, 4), 22, dtype=np.uint8)
+                write_custom_shard_array(self.root / name, v1_data, (1, 1, 4), (20, 1, 4))
+                write_custom_shard_array(self.root / (name + '-v2'), v2_data, (1, 1, 4), (20, 1, 4))
+                shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+                shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+                etag_v1 = '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+                etag_v2 = '"' + hashlib.sha256(shard_v2).hexdigest() + '"'
+                ver = {'v': 1}
+                vlock = threading.Lock()
+                stop = threading.Event()
+                race_active = threading.Event()
+                writer_idle = threading.Event()
+                writer_idle.set()
+                url = self.url + '/' + name
+                sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+                mc = MemoryCache(4 << 20) if mode == 'memory_cache' else None
+                cache_dir = None if mode == 'memory_cache' else (self.cache / f'b9-race-{mode}')
+                read_mode = 'mmap' if mode.endswith('mmap') else 'slab'
+
+                def serve_race(handler):
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    if rng == 'bytes=0-63':
+                        # Unleash concurrent chunk-16 cache publisher only AFTER r1 has entered Window 1,
+                        # guaranteeing chunk 16 is NOT a pre-existing cache entry.
+                        race_active.set()
+                    with vlock:
+                        blob, tag = (shard_v1, etag_v1) if ver['v'] == 1 else (shard_v2, etag_v2)
+                    im = handler.headers.get('If-Match')
+                    if im and im != tag:
+                        handler.send_error(412)
+                        return True
+                    spec = rng.removeprefix('bytes=')
+                    if spec.startswith('-'):
+                        n = int(spec[1:])
+                        s, e = len(blob) - n, len(blob) - 1
+                    else:
+                        a, b = spec.split('-')
+                        s, e = int(a), int(b)
+                    part = blob[s:e + 1]
+                    handler.send_response(206)
+                    handler.send_header('ETag', tag)
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+
+                self.server.request_hook = serve_race
+                try:
+                    def writer_loop():
+                        with ZarrReader.open(url, cache_dir=cache_dir, threads=1,
+                                             memory_cache=mc, read_mode=read_mode) as rw:
+                            i = 0
+                            while not stop.is_set():
+                                if not race_active.wait(0.05):
+                                    continue
+                                writer_idle.clear()
+                                try:
+                                    while race_active.is_set() and not stop.is_set():
+                                        with vlock:
+                                            ver['v'] = 1 if (i % 2 == 0) else 2
+                                        try:
+                                            _ = int(rw[16, 0, 0])
+                                        except RuntimeError:
+                                            pass
+                                        i += 1
+                                finally:
+                                    writer_idle.set()
+                    tw = threading.Thread(target=writer_loop, daemon=True)
+                    tw.start()
+                    for iteration in range(12):
+                        race_active.clear()
+                        self.assertTrue(writer_idle.wait(5))
+                        if mc is not None:
+                            mc.clear()
+                        elif cache_dir is not None and cache_dir.exists():
+                            for p in list(cache_dir.rglob('*')):
+                                if p.is_file() and p.name != 'zarr.json' and not p.name.endswith('.sqlite3'):
+                                    try:
+                                        p.unlink()
+                                    except OSError:
+                                        pass
+                        with ZarrReader.open(url, cache_dir=cache_dir, threads=1,
+                                             memory_cache=mc, read_mode=read_mode) as r1:
+                            try:
+                                blocks = r1.read_many(sels)
+                            except RuntimeError:
+                                continue
+                            finally:
+                                race_active.clear()
+                            vals = [int(b[0, 0, 0]) for b in blocks]
+                            self.assertEqual(len(set(vals)), 1, f'mixed revision in {mode}: {vals}')
+                finally:
+                    race_active.clear()
+                    stop.set()
+                    tw.join(timeout=5)
+                    self.server.request_hook = None
+
+    def test_bounded_shard_index_memory_and_eviction_reacquisition(self):
+        # Synthetic 64^3 chunks in 1024^3 shards (4096 inner chunks => 65,540 B index per shard).
+        # 1) Cold 200-shard read_many (~12.5 MiB raw index bytes > 8 MiB LRU) keeps live and peak
+        #    full-index retention bounded by the 8 MiB LRU + active worker overhead.
+        # 2) Evicting Shard 0 from the 8 MiB LRU between Window 1 and Window 2 of an active read
+        #    safely reacquires Shard 0 and enforces lightweight revision provenance (succeeds when
+        #    unchanged; rejects when Shard 0 mutated while evicted).
+        tpl = self.root / 'b10-tpl'
+        w = ZarrWriter.create(tpl, shape=(64, 64, 64), chunks=(64, 64, 64), dtype='u1',
+                              version=3, compressor='zstd', separator='/')
+        w[:] = np.full((64, 64, 64), 42, dtype=np.uint8)
+        chunk_a = (tpl / 'c/0/0/0').read_bytes()
+        tpl_b = self.root / 'b10-tpl-b'
+        wb = ZarrWriter.create(tpl_b, shape=(64, 64, 64), chunks=(64, 64, 64), dtype='u1',
+                               version=3, compressor='zstd', separator='/')
+        wb[:] = np.full((64, 64, 64), 99, dtype=np.uint8)
+        chunk_b = (tpl_b / 'c/0/0/0').read_bytes()
+
+        def make_large_index_shard(entries_map):
+            n_inner = 16 * 16 * 16
+            payload = bytearray()
+            tbl = [(0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF)] * n_inner
+            for pos in sorted(entries_map):
+                b = entries_map[pos]
+                tbl[pos] = (len(payload), len(b))
+                payload.extend(b)
+            idx = bytearray(n_inner * 16 + 4)
+            for i, (off, length) in enumerate(tbl):
+                struct.pack_into('<QQ', idx, i * 16, off, length)
+            struct.pack_into('<I', idx, n_inner * 16, crc32c(bytes(idx[:-4])))
+            return bytes(payload) + bytes(idx)
+
+        shard_v1 = make_large_index_shard({i: chunk_a for i in range(17)})
+        shard_v2 = make_large_index_shard({i: chunk_b for i in range(17)})
+        etag_v1 = '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+        etag_v2 = '"' + hashlib.sha256(shard_v2).hexdigest() + '"'
+        n_shards = 200
+        meta = json.dumps({
+            'zarr_format': 3, 'node_type': 'array',
+            'shape': [1024 * n_shards, 1024, 1024], 'data_type': 'uint8',
+            'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [1024, 1024, 1024]}},
+            'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+            'fill_value': 0,
+            'codecs': [{
+                'name': 'sharding_indexed',
+                'configuration': {
+                    'chunk_shape': [64, 64, 64],
+                    'codecs': [
+                        {'name': 'bytes', 'configuration': {'endian': 'little'}},
+                        {'name': 'zstd', 'configuration': {'level': 3, 'checksum': False}},
+                    ],
+                    'index_codecs': [
+                        {'name': 'bytes', 'configuration': {'endian': 'little'}},
+                        {'name': 'crc32c'},
+                    ],
+                    'index_location': 'end',
+                },
+            }],
+        }).encode()
+
+        # Part A: Single 200-shard sparse read_many stays strictly bounded by the 8 MiB LRU.
+        with self.subTest(case='bounded_200_shards'):
+            def serve_200(handler):
+                if handler.path == '/b10/zarr.json':
+                    handler.send_response(200)
+                    handler.send_header('Content-Length', str(len(meta)))
+                    handler.end_headers()
+                    handler.wfile.write(meta)
+                    return True
+                if handler.path.startswith('/b10/c/'):
+                    rng = handler.headers.get('Range') or ''
+                    spec = rng.removeprefix('bytes=')
+                    if spec.startswith('-'):
+                        n = int(spec[1:])
+                        s, e = len(shard_v1) - n, len(shard_v1) - 1
+                    else:
+                        a, b = spec.split('-')
+                        s, e = int(a), int(b)
+                    part = shard_v1[s:e + 1]
+                    handler.send_response(206)
+                    handler.send_header('ETag', etag_v1)
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_v1)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+                return False
+
+            self.server.request_hook = serve_200
+            sels_200 = [np.s_[i * 1024:i * 1024 + 1, 0:1, 0:1] for i in range(n_shards)]
+            try:
+                with ZarrReader.open(self.url + '/b10', threads=1, memory_cache=None) as reader:
+                    blocks = reader.read_many(sels_200)
+                    self.assertEqual(len(blocks), n_shards)
+                    self.assertTrue(all(int(b[0, 0, 0]) == 42 for b in blocks))
+                    st = reader.stats()
+                    self.assertLessEqual(st['shard_index_bytes'], 8 << 20)
+                    self.assertLessEqual(st['peak_shard_index_bytes'], (8 << 20) + (512 << 10))
+            finally:
+                self.server.request_hook = None
+
+        # Part B: Evict Shard 0 from the 8 MiB LRU mid-session (between Window 1 and Window 2 of
+        #         a 17-chunk read on Shard 0), then verify safe reacquisition + revision pinning.
+        for mutate_shard0 in (False, True):
+            with self.subTest(case='eviction_reacquisition', mutate_shard0=mutate_shard0):
+                state = {'ver0': 1, 's0_suffix_gets': 0}
+                slock = threading.Lock()
+                win1_seen = threading.Event()
+                release_win1 = threading.Event()
+
+                def serve_evict(handler):
+                    if handler.path == '/b10/zarr.json':
+                        handler.send_response(200)
+                        handler.send_header('Content-Length', str(len(meta)))
+                        handler.end_headers()
+                        handler.wfile.write(meta)
+                        return True
+                    if handler.path.startswith('/b10/c/'):
+                        rng = handler.headers.get('Range') or ''
+                        is_s0 = handler.path == '/b10/c/0/0/0'
+                        is_suffix = rng.startswith('bytes=-')
+                        if is_s0 and is_suffix:
+                            with slock:
+                                state['s0_suffix_gets'] += 1
+                        if is_s0 and not is_suffix and not win1_seen.is_set():
+                            # Capture rev 1 for Window 1 before pausing so background eviction + optional
+                            # mutation happen while Window 1 is in-flight.
+                            blob, tag = shard_v1, etag_v1
+                            win1_seen.set()
+                            release_win1.wait(15)
+                        else:
+                            with slock:
+                                v0 = state['ver0']
+                            blob, tag = (shard_v2, etag_v2) if (is_s0 and v0 == 2) else (shard_v1, etag_v1)
+                        im = handler.headers.get('If-Match')
+                        if im and im != tag:
+                            handler.send_error(412)
+                            return True
+                        spec = rng.removeprefix('bytes=')
+                        if spec.startswith('-'):
+                            n = int(spec[1:])
+                            s, e = len(blob) - n, len(blob) - 1
+                        else:
+                            a, b = spec.split('-')
+                            s, e = int(a), int(b)
+                        part = blob[s:e + 1]
+                        handler.send_response(206)
+                        handler.send_header('ETag', tag)
+                        handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                        handler.send_header('Content-Length', str(len(part)))
+                        handler.end_headers()
+                        handler.wfile.write(part)
+                        return True
+                    return False
+
+                self.server.request_hook = serve_evict
+                # 17 inner chunks in Shard 0 -> Window 1 (0..15) + Window 2 (16).
+                sels_s0 = [
+                    np.s_[0:1, (i // 16) * 64:(i // 16) * 64 + 1, (i % 16) * 64:(i % 16) * 64 + 1]
+                    for i in range(17)
+                ]
+                sels_evict = [np.s_[i * 1024:i * 1024 + 1, 0:1, 0:1] for i in range(1, n_shards)]
+                try:
+                    with ZarrReader.open(self.url + '/b10', threads=1, memory_cache=None) as reader:
+                        with ThreadPoolExecutor(1) as ex:
+                            fut = ex.submit(lambda: reader.read_many(sels_s0))
+                            self.assertTrue(win1_seen.wait(10))
+                            # Scan 199 other shards (~12.4 MiB > 8 MiB LRU) on the SAME reader to evict Shard 0!
+                            evict_blocks = reader.read_many(sels_evict)
+                            self.assertEqual(len(evict_blocks), n_shards - 1)
+                            if mutate_shard0:
+                                with slock:
+                                    state['ver0'] = 2
+                            release_win1.set()
+                            if mutate_shard0:
+                                with self.assertRaisesRegex(RuntimeError, 'changed|412'):
+                                    fut.result(timeout=15)
+                            else:
+                                blocks = fut.result(timeout=15)
+                                self.assertEqual(len(blocks), 17)
+                                self.assertTrue(all(int(b[0, 0, 0]) == 42 for b in blocks))
+                        st = reader.stats()
+                        self.assertLessEqual(st['shard_index_bytes'], 8 << 20)
+                        self.assertLessEqual(st['peak_shard_index_bytes'], (8 << 20) + (512 << 10))
+                        # Shard 0 had to be reacquired after LRU eviction (>= 2 suffix fetches).
+                        self.assertGreaterEqual(state['s0_suffix_gets'], 2)
+                finally:
+                    release_win1.set()
+                    self.server.request_hook = None
+
+    def test_non_batched_index_revalidation_traffic_and_validators(self):
+        # Twelve 128^3 uint8 chunks (2 MiB decoded > 512 KiB batching cutoff) in one shard.
+        name = 'b11-large'
+        shape = (128 * 12, 128, 128)
+        w1 = ZarrWriter.create(self.root / name, shape=shape, chunks=(128, 128, 128), dtype='u1',
+                               version=3, shards=shape, compressor='zstd', separator='/')
+        w2 = ZarrWriter.create(self.root / (name + '-v2'), shape=shape, chunks=(128, 128, 128), dtype='u1',
+                               version=3, shards=shape, compressor='zstd', separator='/')
+        for i in range(12):
+            w1[i * 128:(i + 1) * 128, :, :] = np.full((128, 128, 128), (i + 1) * 10, dtype=np.uint8)
+            w2[i * 128:(i + 1) * 128, :, :] = np.full((128, 128, 128), (i + 1) * 10 + 5, dtype=np.uint8)
+        # Pad v2 with extra trailing payload bytes (different total length) by writing a varied pattern in chunk 11.
+        w2[11 * 128:12 * 128, :, :] = np.arange(128 * 128 * 128, dtype=np.uint32).astype(np.uint8).reshape(128, 128, 128)
+        shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+        shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+        self.assertNotEqual(len(shard_v1), len(shard_v2))
+        sels = [np.s_[i * 128:i * 128 + 1, 0:1, 0:1] for i in range(12)]
+        expected_v1 = [(i + 1) * 10 for i in range(12)]
+
+        # 1. Stable server: missing ETag, weak ETag, strong ETag, both threads=1 and threads=4 => 13 requests.
+        for tag_mode in ('absent', 'weak', 'strong'):
+            for threads in (1, 4):
+                with self.subTest(case=f'stable_{tag_mode}_t{threads}'):
+                    reqs = []
+                    if_matches = []
+                    lock = threading.Lock()
+                    etag = None if tag_mode == 'absent' else (
+                        'W/"b11-v1"' if tag_mode == 'weak' else '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+                    )
+
+                    def serve_stable(handler):
+                        if handler.path != f'/{name}/c/0/0/0':
+                            return False
+                        rng = handler.headers.get('Range') or ''
+                        with lock:
+                            reqs.append(rng)
+                            if handler.headers.get('If-Match'):
+                                if_matches.append(handler.headers.get('If-Match'))
+                        spec = rng.removeprefix('bytes=')
+                        if spec.startswith('-'):
+                            n = int(spec[1:])
+                            s, e = len(shard_v1) - n, len(shard_v1) - 1
+                        else:
+                            a, b = spec.split('-')
+                            s, e = int(a), int(b)
+                        part = shard_v1[s:e + 1]
+                        handler.send_response(206)
+                        if etag is not None:
+                            handler.send_header('ETag', etag)
+                        handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_v1)}')
+                        handler.send_header('Content-Length', str(len(part)))
+                        handler.end_headers()
+                        handler.wfile.write(part)
+                        return True
+
+                    self.server.request_hook = serve_stable
+                    try:
+                        with ZarrReader.open(self.url + '/' + name, threads=threads, memory_cache=None) as reader:
+                            blocks = reader.read_many(sels)
+                            self.assertEqual([int(b[0, 0, 0]) for b in blocks], expected_v1)
+                            self.assertEqual(len(reqs), 13)
+                            self.assertEqual(sum(1 for r in reqs if r.startswith('bytes=-')), 1)
+                            if tag_mode == 'strong':
+                                self.assertEqual(len(if_matches), 12)
+                            else:
+                                self.assertEqual(if_matches, [])
+                    finally:
+                        self.server.request_hook = None
+
+        # 2. Observable changes on non-batched path: changed weak ETag, changed/one-sided Last-Modified,
+        #    and changed object length all raise immediately on the next payload range.
+        for mutation in ('weak_etag', 'last_modified', 'onesided_last_modified', 'object_length'):
+            with self.subTest(case=f'mutation_{mutation}'):
+                payload_seen = 0
+                lock = threading.Lock()
+
+                def serve_mut(handler):
+                    nonlocal payload_seen
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    is_idx = rng.startswith('bytes=-')
+                    with lock:
+                        if not is_idx:
+                            payload_seen += 1
+                        step = payload_seen
+                    mutated = (not is_idx) and (step >= 2)
+                    blob = shard_v2 if (mutation == 'object_length' and mutated) else shard_v1
+                    spec = rng.removeprefix('bytes=')
+                    if spec.startswith('-'):
+                        n = int(spec[1:])
+                        s, e = len(blob) - n, len(blob) - 1
+                    else:
+                        a, b = spec.split('-')
+                        s, e = int(a), int(b)
+                    part = blob[s:e + 1]
+                    handler.send_response(206)
+                    if mutation == 'weak_etag':
+                        handler.send_header('ETag', 'W/"v2"' if mutated else 'W/"v1"')
+                    elif mutation == 'last_modified':
+                        handler.send_header('Last-Modified', 'Thu, 26 Nov 2026 00:00:02 GMT' if mutated else 'Thu, 26 Nov 2026 00:00:01 GMT')
+                    elif mutation == 'onesided_last_modified' and not mutated:
+                        handler.send_header('Last-Modified', 'Thu, 26 Nov 2026 00:00:01 GMT')
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+
+                self.server.request_hook = serve_mut
+                try:
+                    with ZarrReader.open(self.url + '/' + name, threads=1, memory_cache=None) as reader:
+                        with self.assertRaisesRegex(RuntimeError, 'changed|Content-Range|412'):
+                            reader.read_many(sels[:4])
+                finally:
+                    self.server.request_hook = None
+
+        # 3. Changed index contents (same object length, NO ETag, NO Last-Modified) detected across
+        #    a 16-chunk window boundary on ONE shard (17 chunks => Window 2 revalidates index!).
+        with self.subTest(case='same_size_index_change_across_single_shard_windows'):
+            name_idx = 'b11-same-size-idx'
+            d1 = np.full((18, 1, 4), 11, dtype=np.uint8)
+            write_custom_shard_array(self.root / name_idx, d1, (1, 1, 4), (18, 1, 4))
+            raw1 = (self.root / name_idx / 'c/0/0/0').read_bytes()
+            # Build raw2 with identical total length, swapping chunk 16 & chunk 17 offsets in the index table!
+            idx_bytes = 18 * 16 + 4
+            pay = raw1[:-idx_bytes]
+            tbl = bytearray(raw1[-idx_bytes:])
+            e16 = bytes(tbl[16 * 16:17 * 16])
+            e17 = bytes(tbl[17 * 16:18 * 16])
+            tbl[16 * 16:17 * 16] = e17
+            tbl[17 * 16:18 * 16] = e16
+            struct.pack_into('<I', tbl, 18 * 16, crc32c(bytes(tbl[:-4])))
+            raw2 = pay + bytes(tbl)
+            self.assertEqual(len(raw1), len(raw2))
+            self.assertNotEqual(raw1[-idx_bytes:], raw2[-idx_bytes:])
+
+            ver = {'v': 1}
+            pay_seen = 0
+
+            def serve_same_size(handler):
+                nonlocal pay_seen
+                if handler.path != f'/{name_idx}/c/0/0/0':
+                    return False
+                rng = handler.headers.get('Range') or ''
+                if not rng.startswith('bytes=-'):
+                    pay_seen += 1
+                    if pay_seen == 16:
+                        ver['v'] = 2
+                blob = raw1 if ver['v'] == 1 else raw2
+                spec = rng.removeprefix('bytes=')
+                if spec.startswith('-'):
+                    n = int(spec[1:])
+                    s, e = len(blob) - n, len(blob) - 1
+                else:
+                    a, b = spec.split('-')
+                    s, e = int(a), int(b)
+                part = blob[s:e + 1]
+                handler.send_response(206)
+                handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                handler.send_header('Content-Length', str(len(part)))
+                handler.end_headers()
+                handler.wfile.write(part)
+                return True
+
+            self.server.request_hook = serve_same_size
+            try:
+                with ZarrReader.open(self.url + '/' + name_idx, threads=1, memory_cache=None) as reader:
+                    with self.assertRaisesRegex(RuntimeError, 'changed'):
+                        reader.read_many([np.s_[i:i + 1, 0:1, 0:4] for i in range(17)])
+            finally:
+                self.server.request_hook = None
+
+        # 4. Concurrent readers on the same ZarrReader without ETag keep bounded index fetches.
+        with self.subTest(case='concurrent_readers_absent_etag'):
+            idx_reqs = 0
+            lock = threading.Lock()
+
+            def serve_conc(handler):
+                nonlocal idx_reqs
+                if handler.path != f'/{name}/c/0/0/0':
+                    return False
+                rng = handler.headers.get('Range') or ''
+                if rng.startswith('bytes=-'):
+                    with lock:
+                        idx_reqs += 1
+                spec = rng.removeprefix('bytes=')
+                if spec.startswith('-'):
+                    n = int(spec[1:])
+                    s, e = len(shard_v1) - n, len(shard_v1) - 1
+                else:
+                    a, b = spec.split('-')
+                    s, e = int(a), int(b)
+                part = shard_v1[s:e + 1]
+                handler.send_response(206)
+                handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_v1)}')
+                handler.send_header('Content-Length', str(len(part)))
+                handler.end_headers()
+                handler.wfile.write(part)
+                return True
+
+            self.server.request_hook = serve_conc
+            try:
+                with ZarrReader.open(self.url + '/' + name, threads=4, memory_cache=None) as reader:
+                    with ThreadPoolExecutor(2) as ex:
+                        f1 = ex.submit(lambda: reader.read_many(sels[:6]))
+                        f2 = ex.submit(lambda: reader.read_many(sels[6:]))
+                        b1 = f1.result(timeout=15)
+                        b2 = f2.result(timeout=15)
+                    self.assertEqual([int(b[0, 0, 0]) for b in b1], expected_v1[:6])
+                    self.assertEqual([int(b[0, 0, 0]) for b in b2], expected_v1[6:])
+                    self.assertLessEqual(idx_reqs, 2)
+            finally:
+                self.server.request_hook = None
 
         self.server.request_hook = None
 

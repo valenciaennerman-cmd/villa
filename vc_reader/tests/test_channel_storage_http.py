@@ -172,3 +172,68 @@ class ChannelStorageHttpTests(RemoteFixtureCase):
             self.assertEqual(v1_hits, 2)
             self.assertEqual(v2_suffix_gets, 1)
             self.assertEqual([int(x[0, 0, 0]) for x in out], [73, 73])
+
+    def test_sharded_selective_channels_absent_etag_bounded_and_detects_change(self):
+        # Multiple chunks in one shard without ETag on the selective-channel path must
+        # avoid per-chunk redundant index fetches on a stable server while still detecting
+        # Last-Modified changes on subsequent channel range reads.
+        shape = (4, 8, 8, 64)
+        chunks = (4, 8, 8, 8)
+        shards = (4, 8, 8, 64)
+        data = np.full(shape, 41, dtype=np.uint8)
+        name = 'chan-absent-etag-b11'
+        w = ZarrWriter.create(
+            self.root / name, shape=shape, chunks=chunks, dtype='u1',
+            compressor='blosc', cname='zstd', level=1, version=3, separator='/', shards=shards,
+        )
+        w[:] = data
+        shard_blob = (self.root / name / 'c/0/0/0/0').read_bytes()
+        sels = [(2, slice(0, 1), slice(0, 1), slice(i * 8, i * 8 + 1)) for i in range(8)]
+
+        idx_reqs = 0
+        mutate = False
+        pay_reqs = 0
+        lock = threading.Lock()
+
+        def serve_chan(handler):
+            nonlocal idx_reqs, pay_reqs
+            if handler.path != f'/{name}/c/0/0/0/0':
+                return False
+            rng = handler.headers.get('Range') or ''
+            is_idx = rng.startswith('bytes=-')
+            with lock:
+                if is_idx:
+                    idx_reqs += 1
+                else:
+                    pay_reqs += 1
+                cur_pay = pay_reqs
+            spec = rng.removeprefix('bytes=')
+            if spec.startswith('-'):
+                n = int(spec[1:])
+                s, e = len(shard_blob) - n, len(shard_blob) - 1
+            else:
+                a, b = spec.split('-')
+                s, e = int(a), int(b)
+            part = shard_blob[s:e + 1]
+            handler.send_response(206)
+            lm = 'Thu, 26 Nov 2026 00:00:02 GMT' if (mutate and not is_idx and cur_pay >= 2) else 'Thu, 26 Nov 2026 00:00:01 GMT'
+            handler.send_header('Last-Modified', lm)
+            handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_blob)}')
+            handler.send_header('Content-Length', str(len(part)))
+            handler.end_headers()
+            handler.wfile.write(part)
+            return True
+
+        self.server.request_hook = serve_chan
+        try:
+            with ZarrReader.open(self.url + '/' + name, memory_cache=None, threads=1) as reader:
+                reader.request_channel_cache([2])
+                out = reader.read_many(sels)
+                self.assertEqual([int(x[0, 0, 0]) for x in out], [41] * 8)
+                self.assertEqual(idx_reqs, 1)
+                mutate = True
+                pay_reqs = 0
+                with self.assertRaisesRegex(RuntimeError, 'changed'):
+                    reader.read_many(sels[:3])
+        finally:
+            self.server.request_hook = None

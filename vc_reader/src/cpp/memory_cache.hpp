@@ -26,8 +26,27 @@ namespace vcr {
 
 // A null ChunkPtr denotes missing data and reads as the array's fill value.
 
+// Immutable remote-shard revision provenance attached to cached chunks and
+// in-process disk publications. Null for non-sharded / local / unprovenanced entries.
+struct ChunkProvenance {
+    bool valid = false;
+    bool exists = true;
+    std::string shard_path;
+    std::string etag;
+    std::string modified;
+    std::uint64_t total = 0;
+    std::uint64_t index_hash = 0;
+};
+using ProvenancePtr = std::shared_ptr<const ChunkProvenance>;
+
 class MemoryCache {
 public:
+    struct EntryView {
+        bool found = false;
+        ChunkPtr chunk;
+        std::uint64_t seq = 0;
+        ProvenancePtr provenance;
+    };
     struct LockTiming { std::uint64_t calls=0, wait_ns=0, hold_ns=0; };
     struct Profile {
         LockTiming get, put, erase, clear, refresh;
@@ -129,23 +148,31 @@ public:
     // Found: (true, chunk or nullptr for "missing"). Not cached: (false, nullptr).
     std::pair<bool, ChunkPtr> get(const std::string& key)
     {
+        auto entry = get_entry(key);
+        return {entry.found, std::move(entry.chunk)};
+    }
+
+    EntryView get_entry(const std::string& key)
+    {
         if (!maintenance_.load(std::memory_order_relaxed)) refresh_if_due();
         auto& shard = shard_for(key);
         TimedLock lock(*this, shard.mutex, shard.profile.get);
         auto* value = shard.entries.get(key);
-        if (!value) { ++shard.misses; return {false, nullptr}; }
+        if (!value) { ++shard.misses; return {}; }
         ++shard.hits;
         value->epoch=epoch_.load(std::memory_order_relaxed);
         update_oldest(shard);
-        return {true, value->chunk};
+        return {true, value->chunk, value->seq, value->provenance};
     }
 
-    void put(const std::string& key, ChunkPtr value)
+    std::uint64_t current_seq() const noexcept { return put_seq_.load(std::memory_order_acquire); }
+
+    void put(const std::string& key, ChunkPtr value, ProvenancePtr provenance = {})
     {
         if (!maintenance_.load(std::memory_order_relaxed)) refresh_if_due();
         const std::size_t cost = value ? value->size() : kMissingCost;
         if (maintenance_.load(std::memory_order_relaxed)) {
-            put_async(key,std::move(value),cost);
+            put_async(key,std::move(value),cost,std::move(provenance));
             return;
         }
         if (cost > budget_.load(std::memory_order_relaxed)) return;
@@ -153,7 +180,8 @@ public:
         {
             TimedLock lock(*this, shard.mutex, shard.profile.put);
             const auto before = shard.entries.bytes();
-            try { shard.entries.put(key, Record{std::move(value),epoch_.load(std::memory_order_relaxed)}, cost); }
+            const auto seq = put_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+            try { shard.entries.put(key, Record{std::move(value),epoch_.load(std::memory_order_relaxed),seq,std::move(provenance)}, cost); }
             catch (...) { account(before, shard.entries.bytes()); throw; }
             account(before, shard.entries.bytes());
             // Do not immediately reject a new key just because its shard was
@@ -269,7 +297,7 @@ private:
     }
     static constexpr std::size_t kMissingCost = 64;
     static constexpr std::uint64_t empty_epoch=std::numeric_limits<std::uint64_t>::max();
-    struct Record { ChunkPtr chunk; std::uint64_t epoch; };
+    struct Record { ChunkPtr chunk; std::uint64_t epoch; std::uint64_t seq = 0; ProvenancePtr provenance; };
     struct alignas(64) Shard {
         mutable std::mutex mutex;
         Lru<Record> entries{std::numeric_limits<std::size_t>::max()};
@@ -395,8 +423,9 @@ private:
         const auto budget=max_bytes();
         return budget-std::min(effective_headroom(),budget);
     }
-    void put_async(const std::string& key, ChunkPtr value, std::size_t cost) {
+    void put_async(const std::string& key, ChunkPtr value, std::size_t cost, ProvenancePtr provenance) {
         ChunkPtr previous; // Keep replaced payload destruction outside the lock.
+        ProvenancePtr previous_prov;
         auto& shard=shard_for(key);
         std::size_t release=0;
         bool offered=false,assisted=false;
@@ -410,7 +439,9 @@ private:
             const auto epoch=epoch_.load(std::memory_order_relaxed);
             const auto [existing,old_cost,replaced]=shard.entries.replace_same_cost(key,cost,[&](Record& old) {
                 previous=std::move(old.chunk);
-                old={std::move(value),epoch};
+                previous_prov=std::move(old.provenance);
+                const auto seq=put_seq_.fetch_add(1,std::memory_order_acq_rel)+1;
+                old={std::move(value),epoch,seq,std::move(provenance)};
             });
             if(replaced) {
                 update_oldest(shard);
@@ -422,8 +453,9 @@ private:
             if(extra && !reserve_bytes(extra)) {
                 needed=extra;
             } else {
-            if(existing)previous=existing->chunk;
-            try { shard.entries.put(key,Record{std::move(value),epoch_.load(std::memory_order_relaxed)},cost); }
+            if(existing) { previous=existing->chunk; previous_prov=existing->provenance; }
+            const auto seq=put_seq_.fetch_add(1,std::memory_order_acq_rel)+1;
+            try { shard.entries.put(key,Record{std::move(value),epoch_.load(std::memory_order_relaxed),seq,std::move(provenance)},cost); }
             catch (...) {
                 account(before+extra,shard.entries.bytes());
                 update_oldest(shard);
@@ -450,6 +482,7 @@ private:
           } else std::this_thread::yield();
         }
         previous.reset();
+        previous_prov.reset();
         if(release)bytes_.fetch_sub(release,std::memory_order_relaxed);
         request_eviction(candidate_scan_!=0);
     }
@@ -587,7 +620,7 @@ private:
     long double smoothed_budget_ = 0;
     std::atomic<std::int64_t> next_refresh_{0};
     std::atomic<bool> maintenance_{false},stopping_{false},pressure_{false};
-    std::atomic<std::uint64_t> epoch_{1},bypasses_{0},admitted_{0},evicted_{0},batches_{0};
+    std::atomic<std::uint64_t> epoch_{1},put_seq_{0},bypasses_{0},admitted_{0},evicted_{0},batches_{0};
     std::atomic<std::uint64_t> offered_{0},pressure_events_{0};
     std::atomic<std::uint64_t> assist_puts_{0},assist_bytes_{0},assist_batches_{0};
     std::atomic<std::uint64_t> selection_scans_{0},reclaim_claims_{0},evicted_entries_{0};

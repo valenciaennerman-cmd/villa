@@ -127,7 +127,8 @@ public:
 
     // owned_file also registers non-Zarr payloads for startup reconciliation.
     // They share the same budget and atomic publication as numeric chunks.
-    void write(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false)
+    void write(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false,
+               const std::function<void(const platform::FileStat&)>& before_publish = {})
     {
         check_path(path);
         if (!leaves_free_space(size))
@@ -142,6 +143,11 @@ public:
             if (size > static_cast<std::uint64_t>(available))
                 return;  // A chunk larger than the budget is served without caching.
             evict_to(available - static_cast<std::int64_t>(size));
+            if (before_publish) {
+                platform::FileStat st;
+                if (platform::fstat(file.fd(), st) == 0)
+                    before_publish(st);
+            }
             file.publish();
             record(path, static_cast<std::int64_t>(size));
             if (owned_file) {
