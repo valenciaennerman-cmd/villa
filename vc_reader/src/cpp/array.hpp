@@ -1810,7 +1810,7 @@ private:
                         if (platform::fstat(mf.fd(), mst) != 0)
                             throw std::system_error(errno, std::generic_category(), "stat " + mp);
                         auto disk_prov = !shard_path.empty()
-                            ? DiskProvenanceRegistry::instance().lookup(mst, shard_path, k, true)
+                            ? lookup_disk_provenance(layer.root, mst, shard_path, k, true, nullptr)
                             : ProvenancePtr{};
                         if (during_session && session && (!disk_prov || !disk_prov->valid))
                             continue;
@@ -1829,21 +1829,35 @@ private:
                     return platform::fstat(file.fd(),st);}();
                 if (statResult)
                     throw std::system_error(errno,std::generic_category(),"stat "+path);
-                auto disk_prov = !shard_path.empty()
-                    ? DiskProvenanceRegistry::instance().lookup(st, shard_path, k, false)
-                    : ProvenancePtr{};
-                if (during_session && session && (!disk_prov || !disk_prov->valid))
-                    continue;
-                if (skip_unprovenanced && (!disk_prov || !disk_prov->valid))
-                    continue;
-                if (codecs_[li] == Codec::Delta3d && !layer.allow_lossy) {
-                    // Preserve the existing lossless-cache eligibility check on the same open fd.
-                    auto whole = decode_layer_fd(li, file.fd(), path);
-                    if (whole) decoded = split(*whole);
-                } else decoded = decode_channels(codecs_[li],chunk_bytes_,plane,missing,relevant,
-                    std::size_t(st.size),[&](auto off, auto size, auto* dst) {
-                        pread_exact(file.fd(),dst,size,std::int64_t(off),path);
-                    });
+                const bool require_verified_disk = !shard_path.empty() && ((during_session && session) || skip_unprovenanced);
+                ProvenancePtr disk_prov;
+                if (require_verified_disk) {
+                    auto raw = read_whole(file.fd(), path);
+                    const auto digest = hash_bytes_128(raw.data(), raw.size());
+                    disk_prov = lookup_disk_provenance(layer.root, st, shard_path, k, false, &digest);
+                    if (!disk_prov || !disk_prov->valid)
+                        continue;
+                    if (codecs_[li] == Codec::Delta3d && !layer.allow_lossy) {
+                        auto whole = decode_layer_bytes(li, std::move(raw), path);
+                        if (whole) decoded = split(*whole);
+                    } else {
+                        decoded = decode_channels(codecs_[li], chunk_bytes_, plane, missing, relevant,
+                            raw.size(), [&](auto off, auto size, auto* dst) {
+                                if (off > raw.size() || size > raw.size() - off)
+                                    throw std::runtime_error(path + ": truncated chunk");
+                                std::memcpy(dst, raw.data() + off, size);
+                            });
+                    }
+                } else {
+                    if (codecs_[li] == Codec::Delta3d && !layer.allow_lossy) {
+                        // Preserve the existing lossless-cache eligibility check on the same open fd.
+                        auto whole = decode_layer_fd(li, file.fd(), path);
+                        if (whole) decoded = split(*whole);
+                    } else decoded = decode_channels(codecs_[li],chunk_bytes_,plane,missing,relevant,
+                        std::size_t(st.size),[&](auto off, auto size, auto* dst) {
+                            pread_exact(file.fd(),dst,size,std::int64_t(off),path);
+                        });
+                }
                 if (decoded) {
                     prov = std::move(disk_prov);
                     from_unprovenanced = (!prov || !prov->valid);
@@ -2207,10 +2221,9 @@ private:
         return read_raw_fd(f.fd(), path, w, out_strides, op, output);
     }
 
-    std::optional<ChunkPtr> decode_layer_fd(std::size_t li, int fd, const std::string& path)
+    std::optional<ChunkPtr> decode_layer_bytes(std::size_t li, std::vector<std::uint8_t> data, const std::string& path)
     {
         const LayerSpec& l = spec_.layers[li];
-        auto data = read_whole(fd, path);
         try {
             if (codecs_[li] == Codec::Delta3d && !l.allow_lossy && !delta3d_lossless(data.data(), data.size()))
                 return std::nullopt;  // quantized: not the source's values
@@ -2227,8 +2240,13 @@ private:
         }
     }
 
-    // A layer's whole chunk, decoded, along with any in-process disk provenance verified
-    // against the exact open file descriptor before reading.
+    std::optional<ChunkPtr> decode_layer_fd(std::size_t li, int fd, const std::string& path)
+    {
+        return decode_layer_bytes(li, read_whole(fd, path), path);
+    }
+
+    // A layer's whole chunk, decoded, along with any L1/L2 disk provenance verified
+    // against the exact open file descriptor and payload digest before decoding.
     CacheHit read_layer_chunk_meta(std::size_t li, const std::string& k, const std::string& shard_path,
                                    ZarrStorage::ReadSession* session, bool check_session,
                                    bool require_provenance = false)
@@ -2247,7 +2265,7 @@ private:
                     if (platform::fstat(mf.fd(), mst) != 0)
                         throw std::system_error(errno, std::generic_category(), "stat " + mp);
                     auto prov = !shard_path.empty()
-                        ? DiskProvenanceRegistry::instance().lookup(mst, shard_path, k, true)
+                        ? lookup_disk_provenance(l.root, mst, shard_path, k, true, nullptr)
                         : ProvenancePtr{};
                     if (require_provenance && (!prov || !prov->valid))
                         return {};
@@ -2262,15 +2280,18 @@ private:
         platform::FileStat st;
         if (platform::fstat(f.fd(), st) != 0)
             throw std::system_error(errno, std::generic_category(), "stat " + path);
-        auto prov = !shard_path.empty()
-            ? DiskProvenanceRegistry::instance().lookup(st, shard_path, k, false)
-            : ProvenancePtr{};
+        auto data = read_whole(f.fd(), path);
+        ProvenancePtr prov;
+        if (!shard_path.empty()) {
+            const auto digest = hash_bytes_128(data.data(), data.size());
+            prov = lookup_disk_provenance(l.root, st, shard_path, k, false, &digest);
+        }
         if (require_provenance && (!prov || !prov->valid))
             return {};
         if (check_session && session &&
             verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
             return {};
-        auto decoded = decode_layer_fd(li, f.fd(), path);
+        auto decoded = decode_layer_bytes(li, std::move(data), path);
         if (!decoded)
             return {};
         return CacheHit{true, false, false, false, std::move(*decoded), std::move(prov)};
@@ -2518,19 +2539,42 @@ private:
                 platform::FileStat st;
                 if (platform::fstat(f.fd(), st) != 0)
                     throw std::system_error(errno, std::generic_category(), "stat " + path);
-                auto prov = !sp.empty()
-                    ? DiskProvenanceRegistry::instance().lookup(st, sp, k, false)
-                    : ProvenancePtr{};
-                if (verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
+                if (sp.empty())
                     continue;
-                try {
-                    if (spec_.read_mode == "mmap") {
-                        bool fresh = false;
-                        auto m = maps_.get_from_fd(path, f.fd(), st, fresh);
-                        apply_raw_mapping(m, fresh, path, w, out_strides, op, output);
-                    } else {
-                        read_raw_fd(f.fd(), path, w, out_strides, op, output);
+                if (st.size < 0 || static_cast<std::size_t>(st.size) != chunk_bytes_) {
+                    corrupt(path, std::runtime_error("chunk file has the wrong size"));
+                    if (l.kind == "array") {
+                        fill_pieces(w, out_strides, op, output);
+                        return true;
                     }
+                    continue;
+                }
+                if (spec_.read_mode == "mmap") {
+                    bool fresh = false;
+                    MapCache::MappingPtr m;
+                    try {
+                        m = maps_.get_from_fd(path, f.fd(), st, fresh);
+                    } catch (const std::runtime_error& error) {
+                        corrupt(path, error);
+                        if (l.kind == "array") {
+                            fill_pieces(w, out_strides, op, output);
+                            return true;
+                        }
+                        continue;
+                    }
+                    const auto digest = hash_bytes_128(m->data, m->size);
+                    auto prov = lookup_disk_provenance(l.root, st, sp, k, false, &digest);
+                    if (verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
+                        continue;
+                    apply_raw_mapping(m, fresh, path, w, out_strides, op, output);
+                    ++stats_.disk_hits;
+                    return true;
+                }
+                thread_local std::vector<std::uint8_t> verified_scratch;
+                if (verified_scratch.size() < chunk_bytes_)
+                    verified_scratch.resize(chunk_bytes_);
+                try {
+                    pread_exact(f.fd(), verified_scratch.data(), chunk_bytes_, 0, path);
                 } catch (const std::runtime_error& error) {
                     corrupt(path, error);
                     if (l.kind == "array") {
@@ -2539,6 +2583,14 @@ private:
                     }
                     continue;
                 }
+                const auto digest = hash_bytes_128(verified_scratch.data(), chunk_bytes_);
+                auto prov = lookup_disk_provenance(l.root, st, sp, k, false, &digest);
+                if (verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
+                    continue;
+                for (const auto& p : w.pieces)
+                    copy_piece(verified_scratch.data() + offset_of(p.src_lo, chunk_strides_), p, out_strides, output);
+                if (w.has_points())
+                    op->read(verified_scratch.data(), 0, w);
                 ++stats_.disk_hits;
                 return true;
             }
@@ -2554,7 +2606,7 @@ private:
                     if (platform::fstat(mf.fd(), mst) != 0)
                         throw std::system_error(errno, std::generic_category(), "stat " + mp);
                     auto prov = !sp.empty()
-                        ? DiskProvenanceRegistry::instance().lookup(mst, sp, k, true)
+                        ? lookup_disk_provenance(l.root, mst, sp, k, true, nullptr)
                         : ProvenancePtr{};
                     if (verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
                         continue;
@@ -2932,21 +2984,26 @@ private:
         if (write_disabled_.load())
             return;
         const LayerSpec& l = spec_.layers[spec_.write_layer];
-        auto before_pub = [&](const platform::FileStat& st) {
-            if (prov && prov->valid)
-                DiskProvenanceRegistry::instance().record(st, prov->shard_path, k, false, prov);
+        const auto record_bytes = [&](const std::uint8_t* data, std::size_t size) {
+            std::function<void(const platform::FileStat&)> after_pub;
+            if (prov && prov->valid) {
+                const auto digest = hash_bytes_128(data, size);
+                after_pub = [&, digest](const platform::FileStat& st) {
+                    record_disk_provenance(l.root, st, prov->shard_path, k, false, prov, true, digest);
+                };
+            }
+            store_bytes(l.root + "/" + k, data, size, after_pub);
         };
         try {
-            const std::string path = l.root + "/" + k;
             if (l.kind == "vc3d-mirror") {
-                store_bytes(path, payload.data(), payload.size(), before_pub);  // the source's bytes, verbatim
+                record_bytes(payload.data(), payload.size());  // the source's bytes, verbatim
             } else if (codecs_[spec_.write_layer] == Codec::Delta3d) {  // compressed decoded / VC3D Delta3D
                 const std::array<int, 3> shape{static_cast<int>(spec_.chunks[0]), static_cast<int>(spec_.chunks[1]),
                                                static_cast<int>(spec_.chunks[2])};
                 auto enc = encode_delta3d(decoded.data(), decoded.size(), shape, spec_.itemsize);
-                store_bytes(path, enc.data(), enc.size(), before_pub);
+                record_bytes(enc.data(), enc.size());
             } else if (codecs_[spec_.write_layer] == Codec::Raw) {
-                store_bytes(path, decoded.data(), decoded.size(), before_pub);
+                record_bytes(decoded.data(), decoded.size());
             }
         } catch (const std::exception& e) {
             write_failed(e.what());
@@ -2954,27 +3011,30 @@ private:
     }
 
     void store_bytes(const std::string& path, const std::uint8_t* data, std::size_t size,
-                     const std::function<void(const platform::FileStat&)>& before_publish = {})
+                     const std::function<void(const platform::FileStat&)>& after_publish = {})
     {
         if (spec_.disk_cache)
-            spec_.disk_cache->write(path, data, size, false, before_publish);
+            spec_.disk_cache->write(path, data, size, false, after_publish);
         else
-            atomic_write(path, data, size, before_publish);
+            atomic_write(path, data, size, after_publish);
     }
 
     void store_missing(const std::string& k, const ProvenancePtr& prov = {})
     {
         if (write_disabled_.load())
             return;
-        const std::string path = marker_path(spec_.layers[spec_.write_layer], k);
+        const LayerSpec& l = spec_.layers[spec_.write_layer];
+        const std::string path = marker_path(l, k);
         if (path.empty())
             return;
-        auto before_pub = [&](const platform::FileStat& st) {
-            if (prov && prov->valid)
-                DiskProvenanceRegistry::instance().record(st, prov->shard_path, k, true, prov);
-        };
+        std::function<void(const platform::FileStat&)> after_pub;
+        if (prov && prov->valid) {
+            after_pub = [&](const platform::FileStat& st) {
+                record_disk_provenance(l.root, st, prov->shard_path, k, true, prov, false, {0, 0});
+            };
+        }
         try {
-            atomic_write(path, nullptr, 0, before_pub);
+            atomic_write(path, nullptr, 0, after_pub);
         } catch (const std::exception& e) {
             write_failed(e.what());
         }

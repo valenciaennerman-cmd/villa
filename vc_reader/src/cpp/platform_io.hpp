@@ -30,7 +30,8 @@ struct FileTime {
 };
 
 // What fstat(2) reports, with 64-bit sizes on every platform (MinGW's struct stat
-// holds a 32-bit size). Windows reports no inode and whole-second times.
+// holds a 32-bit size). Windows reports volume serial, 64-bit file index and 100-ns
+// modified/changed times via GetFileInformationByHandle{,Ex}, falling back to _fstat64.
 struct FileStat {
     std::int64_t size = 0;
     bool regular = false, directory = false;

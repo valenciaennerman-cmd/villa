@@ -133,6 +133,48 @@ void replace_file(const std::filesystem::path& from, const std::filesystem::path
 
 int fstat(int fd, FileStat& out)
 {
+    auto filetime_to_unix = [](std::int64_t ticks) -> FileTime {
+        constexpr std::int64_t kEpochTicks = 116444736000000000LL;
+        constexpr std::int64_t kTicksPerSec = 10000000LL;
+        const std::int64_t delta = ticks - kEpochTicks;
+        std::int64_t sec = delta / kTicksPerSec;
+        std::int64_t rem = delta % kTicksPerSec;
+        if (rem < 0) {
+            rem += kTicksPerSec;
+            --sec;
+        }
+        return {sec, rem * 100};
+    };
+    const HANDLE handle = os_handle(fd);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (handle != INVALID_HANDLE_VALUE && ::GetFileInformationByHandle(handle, &info)) {
+        out.size = (static_cast<std::int64_t>(info.nFileSizeHigh) << 32) |
+                   static_cast<std::int64_t>(info.nFileSizeLow);
+        out.directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        out.regular = !out.directory && ::GetFileType(handle) == FILE_TYPE_DISK;
+        out.device = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
+        out.inode = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
+                    static_cast<std::uint64_t>(info.nFileIndexLow);
+        bool have_basic = false;
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT >= 0x0600
+        FILE_BASIC_INFO basic{};
+        if (::GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
+            out.modified = filetime_to_unix(basic.LastWriteTime.QuadPart);
+            const std::int64_t chg = basic.ChangeTime.QuadPart != 0
+                ? basic.ChangeTime.QuadPart
+                : basic.LastWriteTime.QuadPart;
+            out.changed = filetime_to_unix(chg);
+            have_basic = true;
+        }
+#endif
+        if (!have_basic) {
+            const std::int64_t wt = (static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                                    static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
+            out.modified = filetime_to_unix(wt);
+            out.changed = out.modified;
+        }
+        return 0;
+    }
     struct _stat64 st{};
     if (::_fstat64(fd, &st) != 0) return -1;
     out.size = static_cast<std::int64_t>(st.st_size);

@@ -2769,9 +2769,9 @@ class V3RemoteTests(RemoteFixtureCase):
                     finally:
                         self.server.request_hook = None
 
-        # 2. Observable changes on non-batched path: changed weak ETag, changed/one-sided Last-Modified,
-        #    and changed object length all raise immediately on the next payload range.
-        for mutation in ('weak_etag', 'last_modified', 'onesided_last_modified', 'object_length'):
+        # 2. Observable changes on non-batched path: changed weak ETag, weak ETag disappearance,
+        #    changed/one-sided Last-Modified, and changed object length all raise immediately.
+        for mutation in ('weak_etag', 'weak_etag_disappearance', 'last_modified', 'onesided_last_modified', 'object_length'):
             with self.subTest(case=f'mutation_{mutation}'):
                 payload_seen = 0
                 lock = threading.Lock()
@@ -2799,6 +2799,8 @@ class V3RemoteTests(RemoteFixtureCase):
                     handler.send_response(206)
                     if mutation == 'weak_etag':
                         handler.send_header('ETag', 'W/"v2"' if mutated else 'W/"v1"')
+                    elif mutation == 'weak_etag_disappearance' and not mutated:
+                        handler.send_header('ETag', 'W/"v1"')
                     elif mutation == 'last_modified':
                         handler.send_header('Last-Modified', 'Thu, 26 Nov 2026 00:00:02 GMT' if mutated else 'Thu, 26 Nov 2026 00:00:01 GMT')
                     elif mutation == 'onesided_last_modified' and not mutated:
@@ -2916,6 +2918,180 @@ class V3RemoteTests(RemoteFixtureCase):
                 self.server.request_hook = None
 
         self.server.request_hook = None
+
+    def test_cross_process_compatible_disk_provenance_and_inode_reuse(self):
+        # B9-A: Compatible disk-cache chunks (slab, mmap, and .missing markers) written by a
+        # separate process during an active ReadSession must be reused with zero extra HTTP GETs.
+        # B9-B: Reusing an unlinked chunk file's (dev, ino, size, mtime) with a different ctime
+        # or modified bytes must NEVER trust stale provenance and mix revisions.
+        import subprocess
+        import sys
+
+        name = 'b9-xproc-compat'
+        d1 = np.empty((17, 1, 4), dtype=np.uint8)
+        d2 = np.empty((17, 1, 4), dtype=np.uint8)
+        for i in range(17):
+            d1[i, 0, :] = 11 + i
+            d2[i, 0, :] = 101 + i
+        write_custom_shard_array(self.root / name, d1, (1, 1, 4), (17, 1, 4))
+        write_custom_shard_array(self.root / (name + '-v2'), d2, (1, 1, 4), (17, 1, 4))
+        shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+        shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+        # Build a rev-A variant where chunk 16 is missing in the shard index.
+        idx_len = 17 * 16 + 4
+        tbl = bytearray(shard_v1[-idx_len:])
+        struct.pack_into('<QQ', tbl, 16 * 16, 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
+        struct.pack_into('<I', tbl, 17 * 16, crc32c(bytes(tbl[:-4])))
+        shard_v1_missing = shard_v1[:-idx_len] + bytes(tbl)
+        etag_v1 = '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+        etag_v1m = '"' + hashlib.sha256(shard_v1_missing).hexdigest() + '"'
+        etag_v2 = '"' + hashlib.sha256(shard_v2).hexdigest() + '"'
+        sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(17)]
+        url = self.url + '/' + name
+        tail_range = 'bytes=64-67'
+
+        for read_mode, missing_tail in (('slab', False), ('mmap', False), ('slab', True)):
+            with self.subTest(case=f'xproc_compatible_{read_mode}_missing{int(missing_tail)}'):
+                blob = shard_v1_missing if missing_tail else shard_v1
+                tag = etag_v1m if missing_tail else etag_v1
+                win1_hit = threading.Event()
+                release_win1 = threading.Event()
+                writer_done = False
+                tail_statuses = []
+
+                def serve_compat(handler):
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    if rng == 'bytes=0-63' and not writer_done:
+                        win1_hit.set()
+                        release_win1.wait(timeout=15)
+                    if writer_done and rng == tail_range:
+                        tail_statuses.append(403)
+                        handler.send_error(403)
+                        return True
+                    spec = rng.removeprefix('bytes=')
+                    if spec.startswith('-'):
+                        n = int(spec[1:])
+                        s, e = len(blob) - n, len(blob) - 1
+                    else:
+                        a, b = spec.split('-')
+                        s, e = int(a), int(b)
+                    part = blob[s:e + 1]
+                    if rng == tail_range:
+                        tail_statuses.append(206)
+                    handler.send_response(206)
+                    handler.send_header('ETag', tag)
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+
+                cdir = self.cache / f'b9-xproc-{read_mode}-{int(missing_tail)}'
+                self.server.request_hook = serve_compat
+                try:
+                    with ZarrReader.open(url, cache_dir=cdir, threads=1, connections=1,
+                                         memory_cache=None, read_mode=read_mode) as reader, ThreadPoolExecutor(1) as ex:
+                        fut = ex.submit(lambda: reader.read_many(sels))
+                        self.assertTrue(win1_hit.wait(timeout=10))
+                        child_code = (
+                            "import sys\n"
+                            "from vc_reader.reader import ZarrReader\n"
+                            "with ZarrReader.open(sys.argv[1], cache_dir=sys.argv[2], threads=1, connections=1, "
+                            "memory_cache=None, read_mode=sys.argv[3]) as w:\n"
+                            "    print(int(w[16, 0, 0]))\n"
+                        )
+                        proc = subprocess.run(
+                            [sys.executable, '-c', child_code, url, str(cdir), read_mode],
+                            check=True, capture_output=True, text=True, timeout=20,
+                        )
+                        expected_tail = 7 if missing_tail else 27
+                        self.assertEqual(int(proc.stdout.strip()), expected_tail)
+                        writer_done = True
+                        release_win1.set()
+                        blocks = fut.result(timeout=15)
+                        got = [int(b[0, 0, 0]) for b in blocks]
+                        self.assertEqual(got, list(range(11, 27)) + [expected_tail])
+                        self.assertEqual(tail_statuses, [] if missing_tail else [206])
+                finally:
+                    release_win1.set()
+                    self.server.request_hook = None
+
+        # B9-B: Inode reuse / ctime & content replacement must never return mixed A+B.
+        for read_mode in ('slab', 'mmap'):
+            with self.subTest(case=f'inode_reuse_{read_mode}'):
+                state = {'v': 1}
+                win1_hit = threading.Event()
+                release_win1 = threading.Event()
+
+                def serve_reuse(handler):
+                    if handler.path != f'/{name}/c/0/0/0':
+                        return False
+                    rng = handler.headers.get('Range') or ''
+                    if rng == 'bytes=0-63':
+                        win1_hit.set()
+                        release_win1.wait(timeout=15)
+                    blob, tag = (shard_v1, etag_v1) if state['v'] == 1 else (shard_v2, etag_v2)
+                    im = handler.headers.get('If-Match')
+                    if im and im != tag:
+                        handler.send_error(412)
+                        return True
+                    spec = rng.removeprefix('bytes=')
+                    if spec.startswith('-'):
+                        n = int(spec[1:])
+                        s, e = len(blob) - n, len(blob) - 1
+                    else:
+                        a, b = spec.split('-')
+                        s, e = int(a), int(b)
+                    part = blob[s:e + 1]
+                    handler.send_response(206)
+                    handler.send_header('ETag', tag)
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+
+                cdir = self.cache / f'b9-reuse-{read_mode}'
+                self.server.request_hook = serve_reuse
+                try:
+                    with ZarrReader.open(url, cache_dir=cdir, threads=1, connections=1,
+                                         memory_cache=None, read_mode=read_mode) as reader, ThreadPoolExecutor(1) as ex:
+                        fut = ex.submit(lambda: reader.read_many(sels))
+                        self.assertTrue(win1_hit.wait(timeout=10))
+                        with ZarrReader.open(url, cache_dir=cdir, threads=1, connections=1,
+                                             memory_cache=None, read_mode=read_mode) as writer:
+                            self.assertEqual(int(writer[16, 0, 0]), 27)
+                        cfiles = [
+                            p for p in cdir.rglob('*')
+                            if p.is_file() and p.stat().st_size == 4 and p.read_bytes() == bytes([27]) * 4
+                        ]
+                        self.assertEqual(len(cfiles), 1)
+                        cfile = cfiles[0]
+                        ost = cfile.stat()
+                        state['v'] = 2
+                        cfile.unlink()
+                        tmp = cfile.with_name(cfile.name + '.reuse.tmp')
+                        replaced = False
+                        for _ in range(256):
+                            tmp.write_bytes(bytes([117]) * 4)
+                            if tmp.stat().st_ino == ost.st_ino:
+                                os.utime(tmp, ns=(ost.st_atime_ns, ost.st_mtime_ns))
+                                tmp.replace(cfile)
+                                replaced = True
+                                break
+                            tmp.unlink()
+                        if not replaced:
+                            tmp.write_bytes(bytes([117]) * 4)
+                            os.utime(tmp, ns=(ost.st_atime_ns, ost.st_mtime_ns))
+                            tmp.replace(cfile)
+                        release_win1.set()
+                        with self.assertRaisesRegex(RuntimeError, r'changed|412|etag|revision'):
+                            fut.result(timeout=15)
+                finally:
+                    release_win1.set()
+                    self.server.request_hook = None
 
     def test_remote_group_companions_offline(self):
         attrs = dict(multiscales=[dict(axes=['y', 'x'], datasets=[dict(path='0')])])

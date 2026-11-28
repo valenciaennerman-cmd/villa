@@ -61,19 +61,42 @@ public:
     }
     // Renames the temporary over `path`. `durable` first syncs the file to disk and, after
     // the rename, its directory, so the published file survives a crash; otherwise the OS
-    // writes back in its own time (chunk and cache writes).
-    void publish(bool durable = false)
+    // writes back in its own time (chunk and cache writes). When `published_stat` is given,
+    // fills it with the post-rename FileStat (including updated ctime) and returns true on success.
+    bool publish(bool durable = false, platform::FileStat* published_stat = nullptr)
     {
         if (durable && platform::fsync(fd_)) throw std::system_error(errno, std::generic_category(), "fsync " + tmp_);
         const int fd = fd_;
         fd_ = -1;
+        bool stat_ok = false;
+#ifdef _WIN32
         if (::close(fd)) throw std::system_error(errno, std::generic_category(), "close " + tmp_);
         platform::replace_file(utf8Path(tmp_), utf8Path(path_), durable);
         tmp_.clear();
+        if (published_stat) {
+            const int rfd = platform::open_file(utf8Path(path_), O_RDONLY);
+            if (rfd >= 0) {
+                stat_ok = platform::fstat(rfd, *published_stat) == 0;
+                ::close(rfd);
+            }
+        }
+#else
+        try {
+            platform::replace_file(utf8Path(tmp_), utf8Path(path_), durable);
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
+        tmp_.clear();
+        if (published_stat)
+            stat_ok = platform::fstat(fd, *published_stat) == 0;
+        if (::close(fd)) throw std::system_error(errno, std::generic_category(), "close " + path_);
+#endif
         if (durable) {
             const auto parent = utf8Path(path_).parent_path();
             platform::sync_directory(parent.empty() ? std::filesystem::path(".") : parent, path_);
         }
+        return stat_ok;
     }
 private:
     std::string path_, tmp_;
@@ -81,16 +104,13 @@ private:
 };
 
 inline void atomic_write(const std::string& path, const std::uint8_t* data, std::size_t n,
-                         const std::function<void(const platform::FileStat&)>& before_publish = {})
+                         const std::function<void(const platform::FileStat&)>& after_publish = {})
 {
     AtomicFile file(path);
     file.write(data, n);
-    if (before_publish) {
-        platform::FileStat st;
-        if (platform::fstat(file.fd(), st) == 0)
-            before_publish(st);
-    }
-    file.publish();
+    platform::FileStat st;
+    if (file.publish(false, after_publish ? &st : nullptr) && after_publish)
+        after_publish(st);
 }
 
 } // namespace vcr

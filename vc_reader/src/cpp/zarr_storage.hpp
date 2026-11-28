@@ -1124,9 +1124,9 @@ public:
                 bytes_ += response.bytes;
                 if (response.status == 404) throw std::runtime_error("channel object disappeared during ranged read");
                 validate_range(parse_range(response.content_range), base+offset, size, total);
-                if (!etag.empty() && !response.etag.empty() && etag != response.etag)
+                if (response.etag != etag)
                     throw std::runtime_error("channel object changed during ranged read");
-                if (!is_strong_etag(etag) && !modified.empty() && !response.modified.empty() && modified != response.modified)
+                if (!is_strong_etag(etag) && response.modified != modified)
                     throw std::runtime_error("channel object changed during ranged read");
                 std::memcpy(dst, body.data(), size);
             });
@@ -1244,11 +1244,11 @@ private:
         if (response.status == 404)
             changed_shard(path, lookup, can_retry, HttpRangeChanged("shard disappeared after index read"));
         const auto range = parse_range(response.content_range);
-        if (!etag.empty() && !response.etag.empty() && response.etag != etag)
+        if (range.first != offset || range.last - range.first + 1 != length)
+            validate_range(range, offset, length, total);
+        if (response.etag != etag)
             changed_shard(path, lookup, can_retry, HttpRangeChanged("shard changed during ranged read"));
-        if (etag.empty() && !response.etag.empty())
-            changed_shard(path, lookup, can_retry, HttpRangeChanged("shard changed during ranged read"));
-        if (!is_strong_etag(etag) && (!modified.empty() || !response.modified.empty()) && response.modified != modified)
+        if (!is_strong_etag(etag) && response.modified != modified)
             changed_shard(path, lookup, can_retry, HttpRangeChanged("shard changed during ranged read"));
         if (range.total != total)
             changed_shard(path, lookup, can_retry,

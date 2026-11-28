@@ -248,10 +248,13 @@ public:
     {
         fresh = false;
         auto same_stat = [&](const Mapping& existing) {
-            return existing.stat.device == st.device && existing.stat.inode == st.inode &&
+            return st.inode != 0 &&
+                   existing.stat.device == st.device && existing.stat.inode == st.inode &&
                    existing.stat.size == st.size &&
                    existing.stat.modified.seconds == st.modified.seconds &&
-                   existing.stat.modified.nanoseconds == st.modified.nanoseconds;
+                   existing.stat.modified.nanoseconds == st.modified.nanoseconds &&
+                   existing.stat.changed.seconds == st.changed.seconds &&
+                   existing.stat.changed.nanoseconds == st.changed.nanoseconds;
         };
         {
             std::lock_guard lock(mutex_);

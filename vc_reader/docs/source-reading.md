@@ -62,19 +62,23 @@ and any incompatible shard replacement after commitment raises rather than
 returning mixed-revision chunks or persisting contradictory offline cache
 entries. Pre-existing memory, write-behind, and disk cache entries present
 before the read begins remain trusted without remote revalidation; compatible
-cache entries and missing markers published during an active read remain usable
-after atomic provenance verification on the same entry or open file descriptor,
-while incompatible or unprovenanced during-session publications cannot bypass
-the read's shard revision check. Full byte-level revision consistency across
+cache entries and missing markers published during an active read—including
+across independent readers and processes sharing a cache directory—remain usable
+after post-rename file-identity (`device`, `inode`, `size`, `mtime`, `ctime`)
+and content-digest provenance verification against the exact open file
+descriptor or memory entry via a bounded per-layer provenance store, while
+incompatible or unprovenanced during-session publications cannot bypass the
+read's shard revision check. Full byte-level revision consistency across
 ranges and windows requires strong ETags (enforced via `If-Match`); when a
 server provides only a weak ETag or omits `ETag`, the reader disables range
-merging and cross-visit index retention, checks `ETag`, `Last-Modified`, object
-length, and `404` on every payload range, and revalidates the shard index across
-shard switches and every 16 chunk uses (bounded traffic on single-shard
-non-batched reads), checking `ETag`, `Last-Modified`, object length, and shard
-index hash/bytes—weaker validators, lengths, and index hashes cannot
-conclusively prove byte identity against same-size in-place payload overwrites
-whose validator and index remain unchanged within a window. An HTTP 416 on
+merging and cross-visit index retention, checks `ETag` (including validator
+change, appearance, or disappearance), `Last-Modified`, object length, and `404`
+on every payload range, and revalidates the shard index across shard switches
+and every 16 chunk uses (bounded traffic on single-shard non-batched reads),
+checking `ETag`, `Last-Modified`, object length, and shard index hash/bytes—weaker
+validators, lengths, and index hashes cannot conclusively prove byte identity
+against same-size in-place payload overwrites whose validator and index remain
+unchanged within a window. An HTTP 416 on
 a merged range falls back to individual ranges for the same shard version.
 Cancelable, cache-only, streaming and selective-channel reads keep their
 regular chunk path. A reused index from another shard visit requires a strong
