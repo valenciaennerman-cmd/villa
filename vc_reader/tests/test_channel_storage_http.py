@@ -237,3 +237,209 @@ class ChannelStorageHttpTests(RemoteFixtureCase):
                     reader.read_many(sels[:3])
         finally:
             self.server.request_hook = None
+
+    def test_sharded_single_chunk_multichannel_join_enforces_revision_consistency(self):
+        # Joining an in-flight channel 0 fetch (rev A) and then fetching channel 1 after the
+        # shard switches to rev B must reject mixed-revision channels even for a single-chunk read,
+        # while a compatible concurrent channel publication remains usable without extra HTTP fetches.
+        shape = (2, 1, 1, 8)
+        chunks = (2, 1, 1, 4)
+        shards = (2, 1, 1, 8)
+        v1 = np.zeros(shape, dtype=np.uint8)
+        v1[0] = 10
+        v1[1] = 11
+        v2 = np.zeros(shape, dtype=np.uint8)
+        v2[0] = 100
+        v2[1] = 101
+        for name, arr in (('chan-single-mix', v1), ('chan-single-mix-v2', v2)):
+            w = ZarrWriter.create(
+                self.root / name, shape=shape, chunks=chunks, dtype='u1',
+                compressor=None, version=3, separator='/', shards=shards,
+            )
+            w[:] = arr
+        shard_path = self.root / 'chan-single-mix' / 'c/0/0/0/0'
+        v1_bytes = shard_path.read_bytes()
+        v1_etag = '"' + hashlib.sha256(v1_bytes).hexdigest() + '"'
+        v2_bytes = (self.root / 'chan-single-mix-v2' / 'c/0/0/0/0').read_bytes()
+
+        ch0_entered = threading.Event()
+        release_ch0 = threading.Event()
+        held_once = False
+
+        def hook(handler):
+            nonlocal held_once
+            if handler.path == '/chan-single-mix/c/0/0/0/0':
+                rng = handler.headers.get('Range') or ''
+                if rng == 'bytes=0-3' and not held_once:
+                    held_once = True
+                    ch0_entered.set()
+                    release_ch0.wait(timeout=10)
+                    handler.send_response(206)
+                    handler.send_header('ETag', v1_etag)
+                    handler.send_header('Content-Range', f'bytes 0-3/{len(v1_bytes)}')
+                    handler.send_header('Content-Length', '4')
+                    handler.end_headers()
+                    handler.wfile.write(v1_bytes[:4])
+                    return True
+            return False
+
+        self.server.request_hook = hook
+        try:
+            mc = MemoryCache(2 << 20)
+            with ZarrReader.open(self.url + '/chan-single-mix', memory_cache=mc, threads=1, connections=2) as owner, \
+                 ZarrReader.open(self.url + '/chan-single-mix', memory_cache=mc, threads=1, connections=2) as reader:
+                owner.request_channel_cache([0])
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    f_owner = pool.submit(lambda: int(owner[0, 0, 0, 0]))
+                    self.assertTrue(ch0_entered.wait(timeout=10))
+                    f_reader = pool.submit(lambda: reader[0:2, 0:1, 0:1, 0:1].reshape(-1).tolist())
+                    threading.Event().wait(0.05)
+                    shard_path.write_bytes(v2_bytes)
+                    release_ch0.set()
+                    self.assertEqual(f_owner.result(timeout=10), 10)
+                    with self.assertRaisesRegex(RuntimeError, 'changed|412'):
+                        f_reader.result(timeout=10)
+        finally:
+            release_ch0.set()
+            self.server.request_hook = None
+
+    @unittest.skipUnless(hasattr(__import__('os'), 'mkfifo'), 'POSIX mkfifo required')
+    def test_sharded_channel_prepass_rejects_post_snapshot_publications(self):
+        # Channel-mode prepass must reject channel-cache or disk-cache entries published after
+        # ReadSession's snapshot while keeping genuine pre-existing channel/disk entries trusted.
+        import os
+        from concurrent.futures import ThreadPoolExecutor
+
+        shape = (2, 1, 1, 16)
+        chunks = (2, 1, 1, 4)
+        shards = (2, 1, 1, 16)
+        v1 = np.zeros(shape, dtype=np.uint8)
+        v2 = np.zeros(shape, dtype=np.uint8)
+        for i in range(4):
+            v1[0, 0, 0, i * 4:(i + 1) * 4] = 10 + i
+            v1[1, 0, 0, i * 4:(i + 1) * 4] = 20 + i
+            v2[0, 0, 0, i * 4:(i + 1) * 4] = 110 + i
+            v2[1, 0, 0, i * 4:(i + 1) * 4] = 120 + i
+        for name, arr in (('chan-prepass', v1), ('chan-prepass-v2', v2)):
+            w = ZarrWriter.create(
+                self.root / name, shape=shape, chunks=chunks, dtype='u1',
+                compressor=None, version=3, separator='/', shards=shards,
+            )
+            w[:] = arr
+        v1_bytes = (self.root / 'chan-prepass' / 'c/0/0/0/0').read_bytes()
+        v2_bytes = (self.root / 'chan-prepass-v2' / 'c/0/0/0/0').read_bytes()
+        etag_v1 = '"' + hashlib.sha256(v1_bytes).hexdigest() + '"'
+        etag_v2 = '"' + hashlib.sha256(v2_bytes).hexdigest() + '"'
+        url = self.url + '/chan-prepass'
+        sels = [np.s_[0:1, 0:1, 0:1, i * 4:i * 4 + 1] for i in range(4)]
+
+        probe_dir = self.cache / 'chan-prepass-probe'
+        with ZarrReader.open(url, cache_dir=probe_dir, threads=1, memory_cache=None) as pr:
+            self.assertEqual(int(pr[0, 0, 0, 0]), 10)
+        chunk0_rel = next(p.relative_to(probe_dir) for p in probe_dir.rglob('*') if p.is_file() and p.name == '0')
+        ns_rel = chunk0_rel.parent.parent.parent.parent  # <ns>/0/0/0/0 -> <ns>
+
+        for mode in ('memory', 'disk'):
+            for compatible in (False, True):
+                with self.subTest(mode=mode, compatible=compatible):
+                    state = {'v': 1 if compatible else 2}
+
+                    def serve_chan_prepass(handler):
+                        if handler.path != '/chan-prepass/c/0/0/0/0':
+                            return False
+                        rng = handler.headers.get('Range') or ''
+                        blob, tag = (v1_bytes, etag_v1) if state['v'] == 1 else (v2_bytes, etag_v2)
+                        im = handler.headers.get('If-Match')
+                        if im and im != tag:
+                            handler.send_error(412)
+                            return True
+                        spec = rng.removeprefix('bytes=')
+                        if spec.startswith('-'):
+                            n = int(spec[1:])
+                            s, e = len(blob) - n, len(blob) - 1
+                        else:
+                            a, b = spec.split('-')
+                            s, e = int(a), int(b)
+                        part = blob[s:e + 1]
+                        handler.send_response(206)
+                        handler.send_header('ETag', tag)
+                        handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                        handler.send_header('Content-Length', str(len(part)))
+                        handler.end_headers()
+                        handler.wfile.write(part)
+                        return True
+
+                    cdir = self.cache / f'chan-prepass-{mode}-{int(compatible)}'
+                    fifo0 = cdir / ns_rel / '0/0/0/0'
+                    fifo1 = cdir / ns_rel / '0/0/0/1'
+                    fifo0.parent.mkdir(parents=True, exist_ok=True)
+                    os.mkfifo(fifo0)
+                    os.mkfifo(fifo1)
+                    mc = MemoryCache(2 << 20) if mode == 'memory' else None
+
+                    self.server.request_hook = serve_chan_prepass
+                    wfd0 = wfd1 = -1
+                    try:
+                        if compatible:
+                            state['v'] = 2
+                            if mode == 'memory':
+                                with ZarrReader.open(url, threads=1, memory_cache=mc) as seed_r:
+                                    seed_r.request_channel_cache([0])
+                                    self.assertEqual(int(seed_r[0, 0, 0, 8]), 112)
+                            else:
+                                with ZarrReader.open(url, cache_dir=cdir, threads=1, memory_cache=None) as seed_r:
+                                    self.assertEqual(seed_r[0:2, 0, 0, 8].tolist(), [112, 122])
+                            state['v'] = 1
+
+                        with ZarrReader.open(url, cache_dir=cdir, threads=1, connections=2, memory_cache=mc) as reader, \
+                             ThreadPoolExecutor(max_workers=1) as ex:
+                            reader.request_channel_cache([0])
+                            fut = ex.submit(lambda: reader.read_many(sels))
+                            threading.Event().wait(0.05)
+                            self.assertFalse(fut.done())
+
+                            if mode == 'memory':
+                                with ZarrReader.open(url, threads=1, memory_cache=mc) as wr:
+                                    wr.request_channel_cache([0])
+                                    self.assertEqual(int(wr[0, 0, 0, 12]), 13 if compatible else 113)
+                            else:
+                                with ZarrReader.open(url, cache_dir=cdir, threads=1, memory_cache=None) as wr:
+                                    self.assertEqual(
+                                        wr[0:2, 0, 0, 12].tolist(),
+                                        [13, 23] if compatible else [113, 123],
+                                    )
+
+                            state['v'] = 1
+                            wfd0 = os.open(fifo0, os.O_WRONLY | os.O_NONBLOCK)
+                            wfd1 = os.open(fifo1, os.O_WRONLY | os.O_NONBLOCK)
+                            fifo0.unlink()
+                            fifo1.unlink()
+                            os.close(wfd0); wfd0 = -1
+                            os.close(wfd1); wfd1 = -1
+
+                            if compatible:
+                                out = fut.result(timeout=15)
+                                self.assertEqual([int(b[0, 0, 0, 0]) for b in out], [10, 11, 112, 13])
+                            else:
+                                with self.assertRaisesRegex(RuntimeError, 'changed|412'):
+                                    fut.result(timeout=15)
+                    finally:
+                        for fp, fd in ((fifo0, wfd0), (fifo1, wfd1)):
+                            if fp.exists():
+                                try:
+                                    if fd < 0:
+                                        fd = os.open(fp, os.O_WRONLY | os.O_NONBLOCK)
+                                except OSError:
+                                    pass
+                                try:
+                                    fp.unlink()
+                                except OSError:
+                                    pass
+                            if fd >= 0:
+                                os.close(fd)
+                        self.server.request_hook = None
+
+
+if __name__ == '__main__':
+    unittest.main()

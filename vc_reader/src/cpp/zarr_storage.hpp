@@ -131,6 +131,9 @@ public:
         std::condition_variable refresh_cv;
         std::uint64_t mem_start_seq = 0;
         std::uint64_t wb_start_gen = 0;
+        std::uint64_t disk_start_seq = 0;
+        std::uint64_t map_start_seq = 0;
+        std::int64_t start_realtime_ns = 0;
         std::unordered_map<std::string, std::vector<std::size_t>> planned_positions;
         std::unordered_map<std::string, ShardPin> shards;
 

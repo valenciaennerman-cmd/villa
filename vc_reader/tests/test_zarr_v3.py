@@ -3111,6 +3111,159 @@ class V3RemoteTests(RemoteFixtureCase):
             np.testing.assert_array_equal(reader.companions['supervision'].read((0, 0), (3, 4)), expected)
         self.assertEqual(before, self.counts)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX FIFO prepass barrier')
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'POSIX mkfifo required')
+    def test_prepass_rejects_post_snapshot_publications_while_preserving_preexisting_trust(self):
+        # Entries published AFTER ReadSession's sequence/generation/timestamp snapshot — even while
+        # try_resolve_preexisting() is still running — must NOT be classified as pre-existing and
+        # bypass shard revision verification. Meanwhile, genuine pre-existing cache entries present
+        # immediately before read_many starts remain trusted without remote revalidation.
+        import subprocess
+        import sys
+
+        name = 'b9-prepass-window'
+        d1 = np.empty((4, 1, 4), dtype=np.uint8)
+        d2 = np.empty((4, 1, 4), dtype=np.uint8)
+        for i in range(4):
+            d1[i, 0, :] = 11 + i
+            d2[i, 0, :] = 101 + i
+        write_custom_shard_array(self.root / name, d1, (1, 1, 4), (4, 1, 4))
+        write_custom_shard_array(self.root / (name + '-v2'), d2, (1, 1, 4), (4, 1, 4))
+        shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+        shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+        etag_v1 = '"' + hashlib.sha256(shard_v1).hexdigest() + '"'
+        etag_v2 = '"' + hashlib.sha256(shard_v2).hexdigest() + '"'
+        url = self.url + '/' + name
+        sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(4)]
+
+        # Discover relative cache path for chunk 0 and chunk 1
+        probe_dir = self.cache / 'prepass-probe'
+        with ZarrReader.open(url, cache_dir=probe_dir, threads=1, memory_cache=None) as pr:
+            self.assertEqual(int(pr[0, 0, 0]), 11)
+        chunk0_rel = next(p.relative_to(probe_dir) for p in probe_dir.rglob('*') if p.is_file() and p.name == '0')
+        ns_rel = chunk0_rel.parent.parent.parent  # <ns>/0/0/0 -> <ns>
+
+        for mode in ('memory', 'disk_inproc', 'disk_xproc'):
+            for compatible in (False, True):
+                with self.subTest(mode=mode, compatible=compatible):
+                    state = {'v': 1 if compatible else 2}
+                    forbid_tail = False
+
+                    def serve_prepass(handler):
+                        if handler.path != f'/{name}/c/0/0/0':
+                            return False
+                        rng = handler.headers.get('Range') or ''
+                        if forbid_tail and rng == 'bytes=12-15':
+                            handler.send_error(403)
+                            return True
+                        blob, tag = (shard_v1, etag_v1) if state['v'] == 1 else (shard_v2, etag_v2)
+                        im = handler.headers.get('If-Match')
+                        if im and im != tag:
+                            handler.send_error(412)
+                            return True
+                        spec = rng.removeprefix('bytes=')
+                        if spec.startswith('-'):
+                            n = int(spec[1:])
+                            s, e = len(blob) - n, len(blob) - 1
+                        else:
+                            a, b = spec.split('-')
+                            s, e = int(a), int(b)
+                        part = blob[s:e + 1]
+                        handler.send_response(206)
+                        handler.send_header('ETag', tag)
+                        handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                        handler.send_header('Content-Length', str(len(part)))
+                        handler.end_headers()
+                        handler.wfile.write(part)
+                        return True
+
+                    cdir = self.cache / f'prepass-{mode}-{int(compatible)}'
+                    fifo0 = cdir / ns_rel / '0/0/0'
+                    fifo1 = cdir / ns_rel / '1/0/0'
+                    fifo0.parent.mkdir(parents=True, exist_ok=True)
+                    fifo1.parent.mkdir(parents=True, exist_ok=True)
+                    os.mkfifo(fifo0)
+                    os.mkfifo(fifo1)
+                    mc = MemoryCache(2 << 20) if mode == 'memory' else None
+
+                    self.server.request_hook = serve_prepass
+                    wfd0 = wfd1 = -1
+                    try:
+                        # Pre-populate chunk 2 BEFORE read_many starts from rev B even in compatible mode:
+                        # genuine pre-existing cache entries must remain trusted without revalidation!
+                        if compatible:
+                            state['v'] = 2
+                            if mode == 'memory':
+                                with ZarrReader.open(url, threads=1, memory_cache=mc) as seed_r:
+                                    self.assertEqual(int(seed_r[2, 0, 0]), 103)
+                            else:
+                                with ZarrReader.open(url, cache_dir=cdir, threads=1, memory_cache=None) as seed_r:
+                                    self.assertEqual(int(seed_r[2, 0, 0]), 103)
+                            state['v'] = 1
+
+                        with ZarrReader.open(url, cache_dir=cdir, threads=1, connections=2, memory_cache=mc) as reader, \
+                             ThreadPoolExecutor(1) as ex:
+                            fut = ex.submit(lambda: reader.read_many(sels))
+                            threading.Event().wait(0.05)
+                            self.assertFalse(fut.done())
+
+                            # Reader is now deterministically inside run_prepass AFTER ReadSession snapshot!
+                            # Publish chunk 3 concurrently!
+                            if mode == 'memory':
+                                with ZarrReader.open(url, threads=1, memory_cache=mc) as wr:
+                                    self.assertEqual(int(wr[3, 0, 0]), 14 if compatible else 104)
+                            elif mode == 'disk_inproc':
+                                with ZarrReader.open(url, cache_dir=cdir, threads=1, memory_cache=None) as wr:
+                                    self.assertEqual(int(wr[3, 0, 0]), 14 if compatible else 104)
+                            else:
+                                child_code = (
+                                    "import sys\n"
+                                    "from vc_reader.reader import ZarrReader\n"
+                                    "with ZarrReader.open(sys.argv[1], cache_dir=sys.argv[2], threads=1, memory_cache=None) as w:\n"
+                                    "    print(int(w[3, 0, 0]))\n"
+                                )
+                                proc = subprocess.run(
+                                    [sys.executable, '-c', child_code, url, str(cdir)],
+                                    check=True, capture_output=True, text=True, timeout=20,
+                                )
+                                self.assertEqual(int(proc.stdout.strip()), 14 if compatible else 104)
+
+                            state['v'] = 1
+                            if compatible:
+                                forbid_tail = True
+
+                            wfd0 = os.open(fifo0, os.O_WRONLY | os.O_NONBLOCK)
+                            wfd1 = os.open(fifo1, os.O_WRONLY | os.O_NONBLOCK)
+                            fifo0.unlink()
+                            fifo1.unlink()
+                            os.close(wfd0); wfd0 = -1
+                            os.close(wfd1); wfd1 = -1
+
+                            if compatible:
+                                blocks = fut.result(timeout=15)
+                                # Chunks 0, 1 fetched from rev A (11, 12); chunk 2 was genuinely pre-existing (103);
+                                # chunk 3 was published concurrently with compatible rev A (14, 0 extra HTTP GETs under 403)!
+                                self.assertEqual([int(b[0, 0, 0]) for b in blocks], [11, 12, 103, 14])
+                            else:
+                                with self.assertRaisesRegex(RuntimeError, r'changed|412|etag|revision'):
+                                    blocks = fut.result(timeout=15)
+                                    self.fail(f'Expected conflict for post-snapshot {mode}, got {[int(b[0, 0, 0]) for b in blocks]}')
+                    finally:
+                        for fp, fd in ((fifo0, wfd0), (fifo1, wfd1)):
+                            if fp.exists():
+                                try:
+                                    if fd < 0:
+                                        fd = os.open(fp, os.O_WRONLY | os.O_NONBLOCK)
+                                except OSError:
+                                    pass
+                                try:
+                                    fp.unlink()
+                                except OSError:
+                                    pass
+                            if fd >= 0:
+                                os.close(fd)
+                        self.server.request_hook = None
+
 
 if __name__ == '__main__':
     unittest.main()

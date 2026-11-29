@@ -1,13 +1,23 @@
 #include <vc_reader/array.hpp>
 #include <vc_reader/native/codecs.hpp>
 #include <array>
+#include <atomic>
+#include <cctype>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <map>
+#include <mutex>
+#include <sstream>
 #include <stdexcept>
+#include <thread>
 #ifndef _WIN32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -285,6 +295,340 @@ int main()
         const double point[]{0,0,0,0};
         broken.sample_nearest_cached(point,1,&out,&miss);
         require(!miss && out == 9,"cached absent selected channel is fill, not cache miss");
+#ifndef _WIN32
+        // Sharded remote selected_span provenance regressions:
+        // 1) Second channel-cache lookup with multiple channels must verify each channel's
+        //    provenance (never overwriting an incompatible revision with the last seen_prov).
+        // 2) Partial second-lookup cache hit + remote fetch of remaining channels must verify
+        //    both cached and remote channel revisions and never relabel across caches.
+        // 3) Compatible during-session channel cache entries remain usable without extra fetches.
+        {
+            struct LoopbackShardServer {
+                int listen_fd = -1;
+                std::uint16_t port = 0;
+                std::mutex m, wm;
+                struct Obj { std::vector<std::uint8_t> data; std::string etag; };
+                std::map<std::string, Obj> objects;
+                std::function<int(const std::string&, const std::string&)> before_range;
+                std::atomic<int> payload_gets{0};
+                std::thread accept_thread;
+                std::vector<std::thread> workers;
+
+                LoopbackShardServer() {
+                    listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+                    int yes = 1;
+                    ::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+                    sockaddr_in addr{};
+                    addr.sin_family = AF_INET;
+                    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                    addr.sin_port = 0;
+                    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0)
+                        throw std::runtime_error("loopback bind failed");
+                    socklen_t len = sizeof(addr);
+                    ::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len);
+                    port = ntohs(addr.sin_port);
+                    ::listen(listen_fd, 64);
+                    accept_thread = std::thread([this] {
+                        for (;;) {
+                            int cfd = ::accept(listen_fd, nullptr, nullptr);
+                            if (cfd < 0) return;
+                            std::lock_guard lock(wm);
+                            workers.emplace_back([this, cfd] { serve(cfd); });
+                        }
+                    });
+                }
+                ~LoopbackShardServer() {
+                    ::shutdown(listen_fd, SHUT_RDWR);
+                    ::close(listen_fd);
+                    if (accept_thread.joinable()) accept_thread.join();
+                    for (auto& w : workers) if (w.joinable()) w.join();
+                }
+                std::string url() const { return "http://127.0.0.1:" + std::to_string(port); }
+                void put(const std::string& p, std::vector<std::uint8_t> d, std::string e) {
+                    std::lock_guard lock(m);
+                    objects[p] = {std::move(d), std::move(e)};
+                }
+                static void send_all(int fd, const void* buf, std::size_t n) {
+                    const auto* p = static_cast<const char*>(buf);
+                    while (n > 0) {
+                        const ssize_t k = ::send(fd, p, n, MSG_NOSIGNAL);
+                        if (k <= 0) return;
+                        p += k; n -= std::size_t(k);
+                    }
+                }
+                void serve(int cfd) {
+                    std::string req;
+                    char buf[4096];
+                    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 65536) {
+                        const ssize_t k = ::recv(cfd, buf, sizeof(buf), 0);
+                        if (k <= 0) { ::close(cfd); return; }
+                        req.append(buf, std::size_t(k));
+                    }
+                    auto trim_s = [](std::string s) {
+                        while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
+                        std::size_t i = 0; while (i < s.size() && s[i] == ' ') ++i;
+                        return s.substr(i);
+                    };
+                    std::istringstream iss(req);
+                    std::string rl, method, path, proto, range_hdr, if_match, line;
+                    std::getline(iss, rl);
+                    std::istringstream(trim_s(rl)) >> method >> path >> proto;
+                    while (std::getline(iss, line)) {
+                        line = trim_s(line);
+                        if (line.empty()) break;
+                        const auto col = line.find(':');
+                        if (col == std::string::npos) continue;
+                        std::string k = trim_s(line.substr(0, col));
+                        for (char& ch : k) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+                        const std::string v = trim_s(line.substr(col + 1));
+                        if (k == "range") range_hdr = v;
+                        else if (k == "if-match") if_match = v;
+                    }
+                    int forced = before_range ? before_range(path, range_hdr) : 0;
+                    if (forced != 0) {
+                        std::string r = "HTTP/1.1 " + std::to_string(forced) + " Forced\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send_all(cfd, r.data(), r.size()); ::close(cfd); return;
+                    }
+                    if (path.find("/c/") != std::string::npos && !range_hdr.empty() && range_hdr.rfind("bytes=-", 0) != 0)
+                        ++payload_gets;
+                    Obj obj;
+                    {
+                        std::lock_guard lock(m);
+                        auto it = objects.find(path);
+                        if (it == objects.end()) {
+                            const char* r404 = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                            send_all(cfd, r404, std::strlen(r404)); ::close(cfd); return;
+                        }
+                        obj = it->second;
+                    }
+                    if (!if_match.empty() && if_match != obj.etag) {
+                        std::string r412 = "HTTP/1.1 412 Precondition Failed\r\nETag: " + obj.etag + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        send_all(cfd, r412.data(), r412.size()); ::close(cfd); return;
+                    }
+                    std::size_t s = 0, e = obj.data.size() - 1;
+                    int code = 200;
+                    std::string extra = "ETag: " + obj.etag + "\r\n";
+                    if (!range_hdr.empty()) {
+                        code = 206;
+                        const auto sp = range_hdr.substr(6);
+                        if (sp[0] == '-') {
+                            s = obj.data.size() - std::stoull(sp.substr(1));
+                        } else {
+                            const auto d = sp.find('-');
+                            s = std::stoull(sp.substr(0, d));
+                            e = std::stoull(sp.substr(d + 1));
+                        }
+                        extra += "Content-Range: bytes " + std::to_string(s) + "-" + std::to_string(e) + "/" + std::to_string(obj.data.size()) + "\r\n";
+                    }
+                    const std::size_t n = e - s + 1;
+                    std::ostringstream hdr;
+                    hdr << "HTTP/1.1 " << code << (code == 206 ? " Partial Content" : " OK") << "\r\n"
+                        << extra << "Content-Length: " << n << "\r\nConnection: close\r\n\r\n";
+                    const auto hs = hdr.str();
+                    send_all(cfd, hs.data(), hs.size());
+                    send_all(cfd, obj.data.data() + s, n);
+                    ::close(cfd);
+                }
+            };
+
+            auto build_shard = [](std::initializer_list<std::uint8_t> ch_vals, std::size_t n_chunks, std::size_t plane_sz) {
+                const std::size_t cbytes = ch_vals.size() * plane_sz;
+                std::vector<std::uint8_t> out;
+                for (std::size_t c = 0; c < n_chunks; ++c)
+                    for (std::uint8_t v : ch_vals)
+                        out.insert(out.end(), plane_sz, v);
+                std::vector<std::uint8_t> idx;
+                auto push64 = [&](std::uint64_t v) { for (int i = 0; i < 8; ++i) idx.push_back(std::uint8_t((v >> (8 * i)) & 0xffu)); };
+                for (std::size_t c = 0; c < n_chunks; ++c) { push64(c * cbytes); push64(cbytes); }
+                const std::uint32_t crc = vcr::crc32c(idx.data(), idx.size());
+                for (int i = 0; i < 4; ++i) idx.push_back(std::uint8_t((crc >> (8 * i)) & 0xffu));
+                out.insert(out.end(), idx.begin(), idx.end());
+                return out;
+            };
+            auto make_prov = [](const std::string& sp, const std::string& etag, std::uint64_t total) {
+                auto p = std::make_shared<vcr::ChunkProvenance>();
+                p->valid = true; p->exists = true; p->shard_path = sp; p->etag = etag; p->total = total;
+                return p;
+            };
+            auto make_spec = [](const std::string& base, const std::string& id) {
+                vcr::ArraySpec s;
+                s.shape = {3, 1, 1, 8};
+                s.chunks = {3, 1, 1, 4};
+                s.itemsize = 1;
+                s.fill = {0};
+                s.separator = "/";
+                s.identity = id;
+                s.channel_identity = id;
+                s.remote_url = base;
+                s.source_root = base;
+                s.source_prefix = "c/";
+                s.shard_chunks = {1, 1, 1, 2};
+                s.shard_index_end = true;
+                s.shard_index_crc = true;
+                s.threads = 2;
+                return s;
+            };
+
+            // Case A: seen_prov overwrite (incompatible channel 0 = "B" + compatible channel 1 = "A" in second lookup)
+            {
+                LoopbackShardServer srv;
+                const auto shard_a = build_shard({10, 11, 12}, 2, 4);
+                srv.put("/arr/c/0/0/0/0", shard_a, "\"A\"");
+                const std::string base = srv.url() + "/arr";
+                const std::string sp = base + "/c/0/0/0/0";
+                auto mc = std::make_shared<vcr::MemoryCache>(1 << 20);
+                vcr::Array reader(make_spec(base, "prov-check1-seen"), mc);
+                reader.request_channel_cache({2});
+                auto policy = vcr::ChannelPolicy::for_array("prov-check1-seen");
+
+                std::promise<void> held, release_claim, chunk1_done;
+                std::atomic<bool> signaled{false};
+                srv.before_range = [&](const std::string&, const std::string& rng) {
+                    if (rng == "bytes=12-19" && !signaled.exchange(true)) chunk1_done.set_value();
+                    return 0;
+                };
+                auto blocker = std::async(std::launch::async, [&] {
+                    auto claim = policy->reads.acquire("prov-check1-seen|0/0/0/0");
+                    claim.resolve([&] {
+                        held.set_value();
+                        release_claim.get_future().wait();
+                        auto load = std::make_shared<vcr::ChunkLoad>();
+                        load->available = false;
+                        return std::shared_ptr<const vcr::ChunkLoad>(load);
+                    });
+                });
+                held.get_future().wait();
+
+                std::uint8_t out0[8]{}, out1[8]{};
+                auto fut = std::async(std::launch::async, [&] {
+                    reader.read_many({{0, 0, 0, 0}, {0, 0, 0, 4}}, {{2, 1, 1, 4}, {2, 1, 1, 4}}, {out0, out1});
+                });
+                chunk1_done.get_future().wait();
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                mc->put("prov-check1-seen|0/0/0/0|channel=0", std::make_shared<const vcr::Chunk>(4, 100), make_prov(sp, "\"B\"", shard_a.size()));
+                mc->put("prov-check1-seen|0/0/0/0|channel=1", std::make_shared<const vcr::Chunk>(4, 11), make_prov(sp, "\"A\"", shard_a.size()));
+                release_claim.set_value();
+                blocker.get();
+
+                bool rejected_mixed = false;
+                try { fut.get(); } catch (const vcr::HttpRangeChanged&) { rejected_mixed = true; }
+                require(rejected_mixed, "selected_span second lookup must reject incompatible channel provenance when followed by compatible channel");
+            }
+
+            // Case B: Partial second-lookup cache hit (channel 0 = "B") + remote fetch (channel 1 = "A"), plus cross-cache relabeling check
+            {
+                LoopbackShardServer srv;
+                const auto shard_a = build_shard({10, 11, 12}, 2, 4);
+                srv.put("/arr/c/0/0/0/0", shard_a, "\"A\"");
+                const std::string base = srv.url() + "/arr";
+                const std::string sp = base + "/c/0/0/0/0";
+                auto mc1 = std::make_shared<vcr::MemoryCache>(1 << 20);
+                auto mc2 = std::make_shared<vcr::MemoryCache>(1 << 20);
+                vcr::Array r1(make_spec(base, "prov-check1-partial"), mc1);
+                vcr::Array r2(make_spec(base, "prov-check1-partial"), mc2);
+                r1.request_channel_cache({2});
+                auto policy = vcr::ChannelPolicy::for_array("prov-check1-partial");
+
+                std::promise<void> held, release_claim, ch1_remote_entered, release_ch1_remote;
+                std::atomic<bool> ch1_signaled{false};
+                srv.before_range = [&](const std::string&, const std::string& rng) {
+                    if (rng == "bytes=4-7" && !ch1_signaled.exchange(true)) {
+                        ch1_remote_entered.set_value();
+                        release_ch1_remote.get_future().wait();
+                    }
+                    return 0;
+                };
+                auto blocker = std::async(std::launch::async, [&] {
+                    auto claim = policy->reads.acquire("prov-check1-partial|0/0/0/0");
+                    claim.resolve([&] {
+                        held.set_value();
+                        release_claim.get_future().wait();
+                        auto load = std::make_shared<vcr::ChunkLoad>();
+                        load->available = false;
+                        return std::shared_ptr<const vcr::ChunkLoad>(load);
+                    });
+                });
+                held.get_future().wait();
+
+                std::uint8_t out0[8]{}, out1[8]{}, waiter_out[8]{};
+                auto fut1 = std::async(std::launch::async, [&] {
+                    r1.read_many({{0, 0, 0, 0}, {0, 0, 0, 4}}, {{2, 1, 1, 4}, {2, 1, 1, 4}}, {out0, out1});
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                // Populate ONLY channel 0 with incompatible "B"; channel 1 remains missing and goes to HTTP ("bytes=4-7")!
+                mc1->put("prov-check1-partial|0/0/0/0|channel=0", std::make_shared<const vcr::Chunk>(4, 100), make_prov(sp, "\"B\"", shard_a.size()));
+                release_claim.set_value();
+                blocker.get();
+
+                // r1 is now inside SingleFlight fetching channel 1 ("bytes=4-7"). Join r1's SingleFlight from r2 (separate mc2)!
+                ch1_remote_entered.get_future().wait();
+                auto fut2 = std::async(std::launch::async, [&] {
+                    r2.read_many({{0, 0, 0, 0}}, {{2, 1, 1, 4}}, {waiter_out});
+                });
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                release_ch1_remote.set_value();
+
+                bool r1_rejected = false, r2_rejected = false;
+                try { fut1.get(); } catch (const vcr::HttpRangeChanged&) { r1_rejected = true; }
+                try { fut2.get(); } catch (const vcr::HttpRangeChanged&) { r2_rejected = true; }
+                require(r1_rejected, "partial second-lookup cached channel + remote channel must reject incompatible provenance");
+                require(r2_rejected, "joining waiter must also reject mixed channel provenances");
+                const auto mc2_c0 = mc2->get_entry("prov-check1-partial|0/0/0/0|channel=0");
+                if (mc2_c0.found) {
+                    require(mc2_c0.provenance && mc2_c0.provenance->etag == "\"B\"",
+                        "channel 0 from rev B must never be relabeled with rev A provenance in joining cache");
+                }
+            }
+
+            // Case C: Compatible during-session channel cache entries in second lookup remain usable with 0 extra HTTP fetches!
+            {
+                LoopbackShardServer srv;
+                const auto shard_a = build_shard({10, 11, 12}, 2, 4);
+                srv.put("/arr/c/0/0/0/0", shard_a, "\"A\"");
+                const std::string base = srv.url() + "/arr";
+                const std::string sp = base + "/c/0/0/0/0";
+                auto mc = std::make_shared<vcr::MemoryCache>(1 << 20);
+                vcr::Array reader(make_spec(base, "prov-check1-compat"), mc);
+                reader.request_channel_cache({2});
+                auto policy = vcr::ChannelPolicy::for_array("prov-check1-compat");
+
+                std::promise<void> held, release_claim, chunk1_done;
+                std::atomic<bool> signaled{false}, forbid_chunk0{false};
+                srv.before_range = [&](const std::string&, const std::string& rng) {
+                    if (rng == "bytes=12-19" && !signaled.exchange(true)) chunk1_done.set_value();
+                    if (forbid_chunk0.load() && (rng == "bytes=0-3" || rng == "bytes=0-7")) return 403;
+                    return 0;
+                };
+                auto blocker = std::async(std::launch::async, [&] {
+                    auto claim = policy->reads.acquire("prov-check1-compat|0/0/0/0");
+                    claim.resolve([&] {
+                        held.set_value();
+                        release_claim.get_future().wait();
+                        auto load = std::make_shared<vcr::ChunkLoad>();
+                        load->available = false;
+                        return std::shared_ptr<const vcr::ChunkLoad>(load);
+                    });
+                });
+                held.get_future().wait();
+
+                std::uint8_t out0[8]{}, out1[8]{};
+                auto fut = std::async(std::launch::async, [&] {
+                    reader.read_many({{0, 0, 0, 0}, {0, 0, 0, 4}}, {{2, 1, 1, 4}, {2, 1, 1, 4}}, {out0, out1});
+                });
+                chunk1_done.get_future().wait();
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                // Populate channel 0 with COMPATIBLE "A"; forbid HTTP on channel 0 ("bytes=0-3") while allowing channel 1 ("bytes=4-7")!
+                mc->put("prov-check1-compat|0/0/0/0|channel=0", std::make_shared<const vcr::Chunk>(4, 10), make_prov(sp, "\"A\"", shard_a.size()));
+                forbid_chunk0.store(true);
+                release_claim.set_value();
+                blocker.get();
+
+                fut.get();
+                require(out0[0] == 10 && out0[4] == 11 && out1[0] == 10 && out1[4] == 11,
+                    "compatible cached channel 0 + remote channel 1 must succeed without re-fetching channel 0");
+            }
+        }
+#endif
         std::cout << "Channel cache codec parity, sharing, superset, batching, edges, sampling, prefill, corruption and concurrency passed\n";
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

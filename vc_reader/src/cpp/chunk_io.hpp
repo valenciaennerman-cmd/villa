@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -201,18 +202,41 @@ inline void hint_willneed(int fd, std::int64_t offset, std::int64_t length)
 #endif
 }
 
+inline bool same_file_stat(const platform::FileStat& a, const platform::FileStat& b) noexcept
+{
+    return a.regular == b.regular &&
+           a.device == b.device &&
+           a.inode == b.inode &&
+           a.size == b.size &&
+           a.modified.seconds == b.modified.seconds &&
+           a.modified.nanoseconds == b.modified.nanoseconds &&
+           a.changed.seconds == b.changed.seconds &&
+           a.changed.nanoseconds == b.changed.nanoseconds;
+}
+
 // LRU of read-only file mappings, so repeated reads of a chunk need no mmap/munmap.
 class MapCache {
 public:
     struct Mapping {
         const std::uint8_t* data = nullptr;
         std::size_t size = 0;
+        std::uint64_t seq = 0;
         platform::FileStat stat{};
         ~Mapping() { if (data) platform::unmap(data, size); }
     };
     using MappingPtr = std::shared_ptr<const Mapping>;
 
     explicit MapCache(std::size_t capacity) : entries_(capacity) {}
+
+    std::uint64_t current_seq() const noexcept { return put_seq_.load(std::memory_order_acquire); }
+
+    MappingPtr peek_preexisting(const std::string& path, std::uint64_t max_seq)
+    {
+        std::lock_guard lock(mutex_);
+        if (const auto* value = entries_.get(path); value && *value && (*value)->seq <= max_seq)
+            return *value;
+        return nullptr;
+    }
 
     // The mapping of `path` (nullptr if the file does not exist).
     MappingPtr get(const std::string& path, bool& fresh)
@@ -228,6 +252,8 @@ public:
         platform::FileStat st;
         if (platform::fstat(f.fd(), st) != 0)
             throw std::system_error(errno, std::generic_category(), "stat " + path);
+        if (!st.regular)
+            return nullptr;
         auto m = std::make_shared<Mapping>();
         m->size = static_cast<std::size_t>(st.size);
         m->stat = st;
@@ -238,6 +264,7 @@ public:
         }
         std::lock_guard lock(mutex_);
         if (const auto* value = entries_.get(path)) return *value;
+        m->seq = put_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
         entries_.put(path, m, 1);
         fresh = true;
         return m;
@@ -248,13 +275,7 @@ public:
     {
         fresh = false;
         auto same_stat = [&](const Mapping& existing) {
-            return st.inode != 0 &&
-                   existing.stat.device == st.device && existing.stat.inode == st.inode &&
-                   existing.stat.size == st.size &&
-                   existing.stat.modified.seconds == st.modified.seconds &&
-                   existing.stat.modified.nanoseconds == st.modified.nanoseconds &&
-                   existing.stat.changed.seconds == st.changed.seconds &&
-                   existing.stat.changed.nanoseconds == st.changed.nanoseconds;
+            return st.inode != 0 && same_file_stat(existing.stat, st);
         };
         {
             std::lock_guard lock(mutex_);
@@ -272,6 +293,7 @@ public:
         std::lock_guard lock(mutex_);
         if (const auto* value = entries_.get(path); value && same_stat(**value))
             return *value;
+        m->seq = put_seq_.fetch_add(1, std::memory_order_acq_rel) + 1;
         entries_.put(path, m, 1);
         fresh = true;
         return m;
@@ -280,6 +302,7 @@ public:
 private:
     Lru<MappingPtr> entries_;
     std::mutex mutex_;
+    std::atomic<std::uint64_t> put_seq_{0};
 };
 
 }  // namespace vcr
