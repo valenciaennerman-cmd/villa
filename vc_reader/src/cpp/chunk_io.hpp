@@ -230,6 +230,12 @@ public:
 
     std::uint64_t current_seq() const noexcept { return put_seq_.load(std::memory_order_acquire); }
 
+    void erase(const std::string& path)
+    {
+        std::lock_guard lock(mutex_);
+        entries_.erase(path);
+    }
+
     MappingPtr peek_preexisting(const std::string& path, std::uint64_t max_seq)
     {
         std::lock_guard lock(mutex_);

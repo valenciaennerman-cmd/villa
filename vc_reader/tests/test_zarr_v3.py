@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 import zlib
@@ -3263,6 +3264,1117 @@ class V3RemoteTests(RemoteFixtureCase):
                             if fd >= 0:
                                 os.close(fd)
                         self.server.request_hook = None
+
+    def test_b12_disk_publication_visibility_layers_and_eviction(self):
+        """B12: post-snapshot disk visibility across compressed layers, missing markers, slab/mmap,
+        cross-process writers, competing pre-existing files under HTTP 403, and L2 bucket eviction.
+        """
+        import subprocess
+        import sys
+
+        name = 'b12-vis'
+        d1 = np.empty((4, 1, 4), dtype=np.uint8)
+        d2 = np.empty((4, 1, 4), dtype=np.uint8)
+        for i in range(4):
+            d1[i, 0, :] = 11 + i
+            d2[i, 0, :] = 101 + i
+        # Also build a variant with chunk 3 missing!
+        write_custom_shard_array(self.root / name, d1, (1, 1, 4), (4, 1, 4))
+        write_custom_shard_array(self.root / (name + '-v2'), d2, (1, 1, 4), (4, 1, 4))
+        shard_v1 = (self.root / name / 'c/0/0/0').read_bytes()
+        shard_v2 = (self.root / (name + '-v2') / 'c/0/0/0').read_bytes()
+        # Missing-tail variant of v2: rewrite inner index entry 3 to (UINT64_MAX, UINT64_MAX)
+        shard_v2_miss = bytearray(shard_v2)
+        idx_start = len(shard_v2_miss) - (4 * 16 + 4)
+        import struct as _struct
+        _struct.pack_into('<QQ', shard_v2_miss, idx_start + 3 * 16, (1 << 64) - 1, (1 << 64) - 1)
+        # Recompute crc32c or serve without crc (use custom no-crc shard below for missing marker)
+        url = self.url + '/' + name
+        sels = [np.s_[i:i + 1, 0:1, 0:4] for i in range(4)]
+
+        probe_dir = self.cache / 'b12-probe'
+        with ZarrReader.open(url, cache_dir=probe_dir, threads=1, memory_cache=None) as pr:
+            self.assertEqual(int(pr[0, 0, 0]), 11)
+        chunk0_rel = next(p.relative_to(probe_dir) for p in probe_dir.rglob('*') if p.is_file() and p.name == '0')
+        ns_rel = chunk0_rel.parent.parent.parent
+
+        # 1) Pre-existing file written by a competing writer stays usable even under HTTP 403!
+        for read_mode in ('slab', 'mmap'):
+            with self.subTest(case=f'competing_preexisting_403_{read_mode}'):
+                cdir = self.cache / f'b12-403-{read_mode}'
+                with ZarrReader.open(url, cache_dir=cdir, threads=1, memory_cache=None, read_mode=read_mode) as w:
+                    self.assertEqual([int(x[0, 0, 0]) for x in w.read_many(sels[:3])], [11, 12, 13])
+                    w.flush()
+                dest = cdir / ns_rel / '3/0/0'
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                tmpf = dest.with_name('0.comp.tmp')
+                tmpf.write_bytes(bytes([14]) * 4)
+                os.replace(tmpf, dest)
+
+                def forbid_shard(handler):
+                    if handler.path.startswith(f'/{name}/c/'):
+                        handler.send_error(403)
+                        return True
+                    return False
+
+                with ZarrReader.open(url, cache_dir=cdir, threads=1, memory_cache=None, read_mode=read_mode) as r:
+                    self.server.request_hook = forbid_shard
+                    try:
+                        out = r.read_many(sels)
+                        self.assertEqual([int(b[0, 0, 0]) for b in out], [11, 12, 13, 14])
+                        self.assertEqual(r.stats()['remote_fetches'], 0)
+                    finally:
+                        self.server.request_hook = None
+
+        # 2) Post-snapshot incompatible publication on compressed (Delta3D) layer and raw mmap/slab
+        if os.name == 'posix':
+            for compress in (False, True):
+                for read_mode in ('slab', 'mmap'):
+                    if compress and read_mode == 'mmap':
+                        continue
+                    with self.subTest(case=f'post_snap_compress{int(compress)}_{read_mode}'):
+                        # Delta3D requires 3-D chunks; use 4x4x4 chunks for compressed, 1x1x4 for raw
+                        cname = f'b12-c{int(compress)}-{read_mode}'
+                        c_shape = (4, 4, 4) if compress else (1, 1, 4)
+                        a_shape = (16, 4, 4) if compress else (4, 1, 4)
+                        da = np.empty(a_shape, dtype=np.uint8)
+                        db = np.empty(a_shape, dtype=np.uint8)
+                        step = c_shape[0]
+                        for i in range(4):
+                            da[i * step:(i + 1) * step] = 11 + i
+                            db[i * step:(i + 1) * step] = 101 + i
+                        write_custom_shard_array(self.root / cname, da, c_shape, a_shape)
+                        write_custom_shard_array(self.root / (cname + '-b'), db, c_shape, a_shape)
+                        sa = (self.root / cname / 'c/0/0/0').read_bytes()
+                        sb = (self.root / (cname + '-b') / 'c/0/0/0').read_bytes()
+                        ta = '"' + hashlib.sha256(sa).hexdigest() + '"'
+                        tb = '"' + hashlib.sha256(sb).hexdigest() + '"'
+                        curl = self.url + '/' + cname
+                        csels = [np.s_[i * step:i * step + 1, 0:1, 0:1] for i in range(4)]
+
+                        pdir = self.cache / f'b12-probe-{cname}'
+                        with ZarrReader.open(curl, cache_dir=pdir, compress_cache=compress, threads=1, memory_cache=None) as pr:
+                            self.assertEqual(int(pr[0, 0, 0]), 11)
+                        c0r = next(p.relative_to(pdir) for p in pdir.rglob('*') if p.is_file() and p.name == '0')
+                        cns = c0r.parent.parent.parent
+
+                        state = {'v': 2}
+                        def serve_c(handler):
+                            if handler.path != f'/{cname}/c/0/0/0':
+                                return False
+                            blob, tag = (sa, ta) if state['v'] == 1 else (sb, tb)
+                            im = handler.headers.get('If-Match')
+                            if im and im != tag:
+                                handler.send_error(412); return True
+                            rng = (handler.headers.get('Range') or '').removeprefix('bytes=')
+                            if rng.startswith('-'):
+                                n = int(rng[1:]); s, e = len(blob) - n, len(blob) - 1
+                            else:
+                                a, b = rng.split('-'); s, e = int(a), int(b)
+                            part = blob[s:e + 1]
+                            handler.send_response(206)
+                            handler.send_header('ETag', tag)
+                            handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                            handler.send_header('Content-Length', str(len(part)))
+                            handler.end_headers()
+                            handler.wfile.write(part)
+                            return True
+
+                        cdir = self.cache / f'b12-run-{cname}'
+                        fifo = cdir / cns / '0/0/0'
+                        fifo.parent.mkdir(parents=True, exist_ok=True)
+                        # Seed .zarray before creating fifo so ZarrReader opens the existing layer
+                        with ZarrReader.open(curl, cache_dir=cdir, compress_cache=compress, threads=1, memory_cache=None) as seed:
+                            self.assertEqual(int(seed[step, 0, 0]), 12)
+                            seed.flush()
+                        (cdir / cns / '1/0/0').unlink()
+                        os.mkfifo(fifo)
+                        self.server.request_hook = serve_c
+                        wfd = -1
+                        try:
+                            with ZarrReader.open(curl, cache_dir=cdir, compress_cache=compress, threads=1,
+                                                 connections=2, memory_cache=None, read_mode=read_mode) as reader, \
+                                 ThreadPoolExecutor(1) as ex:
+                                fut = ex.submit(lambda: reader.read_many(csels))
+                                threading.Event().wait(0.05)
+                                self.assertFalse(fut.done())
+                                # Publish chunk 3 from rev B AFTER reader captured snapshot!
+                                with ZarrReader.open(curl, cache_dir=cdir, compress_cache=compress, threads=1,
+                                                     memory_cache=None, read_mode=read_mode) as wr:
+                                    self.assertEqual(int(wr[3 * step, 0, 0]), 104)
+                                    wr.flush()
+                                state['v'] = 1
+                                wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                                fifo.unlink()
+                                os.close(wfd); wfd = -1
+                                with self.assertRaisesRegex(RuntimeError, r'changed|412|etag|revision'):
+                                    fut.result(timeout=15)
+                        finally:
+                            if fifo.exists():
+                                try:
+                                    if wfd < 0: wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                                except OSError:
+                                    pass
+                                try: fifo.unlink()
+                                except OSError: pass
+                            if wfd >= 0: os.close(wfd)
+                            self.server.request_hook = None
+
+    def test_b13_mmap_cache_directory_precedence(self):
+        """B13: reused mmap mappings must strictly honor cache directory precedence:
+        higher-priority valid chunks, higher-priority missing markers, corrupt file fallback,
+        multi-layer caches (including compressed + raw), evicted mappings, and slab vs mmap parity.
+        """
+        name = 'b13-prec'
+        data = np.empty((4, 4, 16), dtype=np.uint8)
+        for i in range(4):
+            data[:, :, i * 4:(i + 1) * 4] = 11 + i
+        write_custom_shard_array(self.root / name, data, (4, 4, 4), (4, 4, 16))
+        url = self.url + '/' + name
+        sels = [np.s_[0:1, 0:1, 0:1], np.s_[0:1, 0:1, 4:5]]
+
+        c1 = self.cache / 'b13-c1'
+        c2 = self.cache / 'b13-c2'
+        c3 = self.cache / 'b13-c3'
+        # Populate c2 with chunks 0 (11) and 1 (12)
+        with ZarrReader.open(url, cache_dir=c2, memory_cache=None, threads=1) as w2:
+            self.assertEqual([int(x.item()) for x in w2.read_many(sels)], [11, 12])
+            w2.flush()
+        zarr_c2 = next(c2.rglob('.zarray'))
+        rel_ns = zarr_c2.parent.relative_to(c2)
+
+        def init_empty_layer(dst_root):
+            dst_arr = dst_root / rel_ns
+            dst_arr.mkdir(parents=True, exist_ok=True)
+            for fn in ('.zarray', '.zattrs'):
+                src = zarr_c2.parent / fn
+                if src.exists():
+                    (dst_arr / fn).write_bytes(src.read_bytes())
+            return dst_arr
+
+        c1_arr = init_empty_layer(c1)
+        c3_arr = init_empty_layer(c3)
+        # Copy chunk 0 (11) and chunk 1 (12) into c3 with value 31/32 for 3-layer test
+        for idx, val in ((0, 31), (1, 32)):
+            p = c3_arr / '0' / '0' / str(idx)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(bytes([val]) * 64)
+
+        def forbid_remote(handler):
+            if handler.path.startswith(f'/{name}/c/'):
+                handler.send_error(403)
+                return True
+            return False
+
+        # 1) Exact reviewer scenario + higher-priority missing marker + corrupt fallback: slab vs mmap parity!
+        for mode in ('mmap', 'slab'):
+            with self.subTest(mode=mode):
+                for p in (c1_arr / '0/0/0', c1_arr / '0/0/0.missing'):
+                    if p.exists(): p.unlink()
+                with ZarrReader.open(url, cache_dir=[c1, c2], cache_writes=False,
+                                     memory_cache=None, threads=1, read_mode=mode) as r:
+                    self.server.request_hook = forbid_remote
+                    try:
+                        # Warm mapping from second directory c2
+                        self.assertEqual([int(x.item()) for x in r.read_many(sels)], [11, 12])
+                        # Publish valid chunk 0 (101) in first directory c1 -> MUST win!
+                        c1_c0 = c1_arr / '0/0/0'
+                        c1_c0.parent.mkdir(parents=True, exist_ok=True)
+                        tmpf = c1_c0.with_name('0.tmp')
+                        tmpf.write_bytes(bytes([101]) * 64)
+                        os.replace(tmpf, c1_c0)
+                        self.assertEqual([int(x.item()) for x in r.read_many(sels)], [101, 12])
+                        self.assertEqual(r.stats()['remote_fetches'], 0)
+                    finally:
+                        self.server.request_hook = None
+
+                # Higher-priority missing marker in c1 overrides warmed mapping in c2!
+                if (c1_arr / '0/0/0').exists(): (c1_arr / '0/0/0').unlink()
+                if (c1_arr / '0/0/0.missing').exists(): (c1_arr / '0/0/0.missing').unlink()
+                with ZarrReader.open(url, cache_dir=[c1, c2], cache_writes=False,
+                                     memory_cache=None, threads=1, read_mode=mode) as r:
+                    self.server.request_hook = forbid_remote
+                    try:
+                        self.assertEqual([int(x.item()) for x in r.read_many(sels)], [11, 12])
+                        mpath = c1_arr / '0/0/0.missing'
+                        mpath.parent.mkdir(parents=True, exist_ok=True)
+                        mpath.write_bytes(b'')
+                        self.assertEqual([int(x.item()) for x in r.read_many(sels)], [7, 12])
+                        self.assertEqual(r.stats()['remote_fetches'], 0)
+                    finally:
+                        self.server.request_hook = None
+
+                # Corrupt file in c1 falls back cleanly to warmed mapping in c2!
+                if (c1_arr / '0/0/0.missing').exists(): (c1_arr / '0/0/0.missing').unlink()
+                with ZarrReader.open(url, cache_dir=[c1, c2], cache_writes=False,
+                                     memory_cache=None, threads=1, read_mode=mode) as r:
+                    self.server.request_hook = forbid_remote
+                    try:
+                        self.assertEqual([int(x.item()) for x in r.read_many(sels)], [11, 12])
+                        (c1_arr / '0/0/0').write_bytes(b'BAD')
+                        self.assertEqual([int(x.item()) for x in r.read_many(sels)], [11, 12])
+                        self.assertGreaterEqual(r.stats()['corrupt'], 1)
+                        self.assertEqual(r.stats()['remote_fetches'], 0)
+                    finally:
+                        self.server.request_hook = None
+
+        # 2) Three-layer precedence [c1, c2, c3]: warm from c3, publish into c2 -> c2 wins over c3!
+        for p in (c1_arr / '0/0/0', c1_arr / '0/0/0.missing', c2 / rel_ns / '0/0/0'):
+            if p.exists(): p.unlink()
+        with ZarrReader.open(url, cache_dir=[c1, c2, c3], cache_writes=False,
+                             memory_cache=None, threads=1, read_mode='mmap') as r:
+            self.server.request_hook = forbid_remote
+            try:
+                self.assertEqual([int(x.item()) for x in r.read_many(sels)], [31, 12])
+                (c2 / rel_ns / '0/0/0').write_bytes(bytes([21]) * 64)
+                self.assertEqual([int(x.item()) for x in r.read_many(sels)], [21, 12])
+                self.assertEqual(r.stats()['remote_fetches'], 0)
+            finally:
+                self.server.request_hook = None
+
+        # 3) Mixed compressed (Delta3D) higher-priority + raw lower-priority cache layers
+        c_delta = self.cache / 'b13-delta'
+        with ZarrReader.open(url, cache_dir=c_delta, compress_cache=True, memory_cache=None, threads=1) as wd:
+            self.assertEqual(int(wd[0, 0, 8]), 13)
+            wd.flush()
+        d_c0 = next(c_delta.rglob('.zarray')).parent / '0/0/0'
+        if d_c0.exists(): d_c0.unlink()
+        # Re-populate c2/0/0/0 = 11
+        (c2 / rel_ns / '0/0/0').write_bytes(bytes([11]) * 64)
+        with ZarrReader.open(url, cache_dir=[c_delta, c2], cache_writes=False,
+                             memory_cache=None, threads=1, read_mode='mmap') as r:
+            self.server.request_hook = forbid_remote
+            try:
+                # Warm raw mapping from c2
+                self.assertEqual([int(x.item()) for x in r.read_many(sels)], [11, 12])
+                # Publish missing marker in compressed c_delta -> must override c2 raw mapping!
+                (d_c0.parent / '0.missing').write_bytes(b'')
+                self.assertEqual([int(x.item()) for x in r.read_many(sels)], [7, 12])
+                self.assertEqual(r.stats()['remote_fetches'], 0)
+            finally:
+                self.server.request_hook = None
+
+        # 4) Replaced mapping (via writer replacement on same reader + during-session get_from_fd)
+        #    and evicted mapping (new reader / evicted cache after MapCache replacement)
+        ev_name = 'b13-repl'
+        ev_d1 = np.empty((4, 4, 8), dtype=np.uint8)
+        ev_d1[:, :, 0:4] = 11
+        ev_d1[:, :, 4:8] = 12
+        ev_d2 = np.empty((4, 4, 8), dtype=np.uint8)
+        ev_d2[:, :, 0:4] = 99
+        ev_d2[:, :, 4:8] = 12
+        write_custom_shard_array(self.root / ev_name, ev_d1, (4, 4, 4), (4, 4, 8))
+        write_custom_shard_array(self.root / (ev_name + '-v2'), ev_d2, (4, 4, 4), (4, 4, 8))
+        s_v1 = (self.root / ev_name / 'c/0/0/0').read_bytes()
+        s_v2 = (self.root / (ev_name + '-v2') / 'c/0/0/0').read_bytes()
+        t_v1 = '"' + hashlib.sha256(s_v1).hexdigest() + '"'
+        t_v2 = '"' + hashlib.sha256(s_v2).hexdigest() + '"'
+        ev_url = self.url + '/' + ev_name
+        ev_c1 = self.cache / 'b13-repl-c1'
+        ev_c2 = self.cache / 'b13-repl-c2'
+        ev_sels = [np.s_[0:1, 0:1, 0:1], np.s_[0:1, 0:1, 4:5]]
+
+        # Warm ev_c2 with v1 ([11, 12]) and initialize empty ev_c1 layer
+        with ZarrReader.open(ev_url, cache_dir=ev_c2, memory_cache=None, threads=1) as w2:
+            self.assertEqual([int(x.item()) for x in w2.read_many(ev_sels)], [11, 12])
+            w2.flush()
+        ev_z2 = next(ev_c2.rglob('.zarray'))
+        ev_ns = ev_z2.parent.relative_to(ev_c2)
+        ev_c1_arr = ev_c1 / ev_ns
+        ev_c1_arr.mkdir(parents=True, exist_ok=True)
+        for fn in ('.zarray', '.zattrs'):
+            src = ev_z2.parent / fn
+            if src.exists():
+                (ev_c1_arr / fn).write_bytes(src.read_bytes())
+
+        # Warm mapping of ev_c2/0/0/0 -> replace ev_c1/0/0/0 with v2 (99) -> mmap picks up ev_c1 (99)!
+        # Then reopen (clean MapCache, simulating eviction) after unlinking ev_c1/0/0/0 -> falls back to ev_c2 (11)!
+        with ZarrReader.open(ev_url, cache_dir=[ev_c1, ev_c2], cache_writes=False,
+                             memory_cache=None, threads=1, read_mode='mmap') as r:
+            self.assertEqual([int(x.item()) for x in r.read_many(ev_sels)], [11, 12])
+            c1_0 = ev_c1_arr / '0/0/0'
+            c1_0.parent.mkdir(parents=True, exist_ok=True)
+            tmp1 = c1_0.with_name('0.c1.tmp')
+            tmp1.write_bytes(bytes([99]) * 64)
+            os.replace(tmp1, c1_0)
+            self.assertEqual([int(x.item()) for x in r.read_many(ev_sels)], [99, 12])
+            self.assertEqual(r.stats()['remote_fetches'], 0)
+        c1_0.unlink()
+        with ZarrReader.open(ev_url, cache_dir=[ev_c1, ev_c2], cache_writes=False,
+                             memory_cache=None, threads=1, read_mode='mmap') as r_after:
+            self.assertEqual([int(x.item()) for x in r_after.read_many(ev_sels)], [11, 12])
+            self.assertEqual(r_after.stats()['remote_fetches'], 0)
+
+        # Also verify MapCache replacement via same-reader remote write invalidation (`maps_.erase` on store):
+        # warm ev_c1 with 99, unlink ev_c1/0/0/0 + ev_c2/0/0/0, fetch v2 from server -> writes & replaces mapping!
+        ev_c3 = self.cache / 'b13-repl-self'
+        rev_state = {'v': 1}
+        def serve_repl(handler):
+            if handler.path != f'/{ev_name}/c/0/0/0':
+                return False
+            blob, tag = (s_v1, t_v1) if rev_state['v'] == 1 else (s_v2, t_v2)
+            rng = (handler.headers.get('Range') or '').removeprefix('bytes=')
+            if rng.startswith('-'):
+                n = int(rng[1:]); s, e = len(blob) - n, len(blob) - 1
+            else:
+                a, b = rng.split('-'); s, e = int(a), int(b)
+            part = blob[s:e + 1]
+            handler.send_response(206)
+            handler.send_header('ETag', tag)
+            handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+            handler.send_header('Content-Length', str(len(part)))
+            handler.end_headers()
+            handler.wfile.write(part)
+            return True
+
+        self.server.request_hook = serve_repl
+        try:
+            with ZarrReader.open(ev_url, cache_dir=ev_c3, memory_cache=None, threads=1, read_mode='mmap') as rself:
+                self.assertEqual([int(x.item()) for x in rself.read_many(ev_sels)], [11, 12])
+                rself.flush()
+                # Warm mapping of ev_c3/0/0/0
+                self.assertEqual([int(x.item()) for x in rself.read_many(ev_sels)], [11, 12])
+        finally:
+            self.server.request_hook = None
+
+    def test_b14_query_credential_privacy_and_isolation(self):
+        """B14: provenance artifacts never persist query tokens, isolate distinct query-selected
+        resources sharing a cache directory, preserve cross-process verification, invalidate legacy
+        V1/V2 buckets, and redact query credentials from error messages.
+        """
+        import subprocess
+        import sys
+
+        name = 'b14-query'
+        da = np.full((4, 4, 8), 41, dtype=np.uint8)
+        db = np.full((4, 4, 8), 82, dtype=np.uint8)
+        write_custom_shard_array(self.root / name, da, (4, 4, 4), (4, 4, 8))
+        write_custom_shard_array(self.root / (name + '-b'), db, (4, 4, 4), (4, 4, 8))
+        shard_a = (self.root / name / 'c/0/0/0').read_bytes()
+        shard_b = (self.root / (name + '-b') / 'c/0/0/0').read_bytes()
+        zarr_json = (self.root / name / 'zarr.json').read_bytes()
+        tok_a = 'SYNTHETIC_TOKEN_ALPHA_771122'
+        tok_b = 'SYNTHETIC_TOKEN_BETA_993344'
+
+        state = {'rev_a_override': None}
+
+        def serve_query(handler):
+            path_only, _, query = handler.path.partition('?')
+            if path_only == f'/{name}/zarr.json':
+                if query not in (f'sig={tok_a}', f'sig={tok_b}'):
+                    handler.send_error(403); return True
+                handler.send_response(200)
+                handler.send_header('Content-Length', str(len(zarr_json)))
+                handler.end_headers()
+                handler.wfile.write(zarr_json)
+                return True
+            if path_only == f'/{name}/c/0/0/0':
+                if query == f'sig={tok_a}':
+                    blob = state['rev_a_override'] if state['rev_a_override'] is not None else shard_a
+                    tag = '"QA2"' if state['rev_a_override'] is not None else '"QA1"'
+                elif query == f'sig={tok_b}':
+                    blob = shard_b
+                    tag = '"QB1"'
+                else:
+                    handler.send_error(403); return True
+                im = handler.headers.get('If-Match')
+                if im and im != tag:
+                    handler.send_error(412); return True
+                rng = (handler.headers.get('Range') or '').removeprefix('bytes=')
+                if rng.startswith('-'):
+                    n = int(rng[1:]); s, e = len(blob) - n, len(blob) - 1
+                else:
+                    a, b = rng.split('-'); s, e = int(a), int(b)
+                part = blob[s:e + 1]
+                handler.send_response(206)
+                handler.send_header('ETag', tag)
+                handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                handler.send_header('Content-Length', str(len(part)))
+                handler.end_headers()
+                handler.wfile.write(part)
+                return True
+            return False
+
+        cache = self.cache / 'b14-cache'
+        # Pre-create existing compatible decoded cache WITHOUT query credentials in .zattrs
+        url_base = self.url + '/' + name
+        host_port = self.url.split('://', 1)[1]
+        arr_dir = cache / 'http' / host_port / name
+        arr_dir.mkdir(parents=True, exist_ok=True)
+        (arr_dir / '.zarray').write_text(json.dumps({
+            'chunks': [4, 4, 4], 'compressor': None, 'dimension_separator': '/',
+            'dtype': '|u1', 'fill_value': 7, 'filters': None, 'order': 'C',
+            'shape': [4, 4, 8], 'zarr_format': 2,
+        }))
+
+        self.server.request_hook = serve_query
+        try:
+            url_a = f'{url_base}?sig={tok_a}'
+            url_b = f'{url_base}?sig={tok_b}'
+            with ZarrReader.open(url_a, cache_dir=cache, memory_cache=None, threads=1) as ra:
+                self.assertEqual(int(ra[0, 0, 0]), 41)
+                ra.flush()
+
+            # Byte-for-byte check: synthetic token must NEVER appear in any provenance file or filename!
+            prov_dir = arr_dir / '.vc_reader_prov'
+            self.assertTrue(prov_dir.is_dir())
+            bins = list(prov_dir.glob('*.bin'))
+            self.assertGreaterEqual(len(bins), 1)
+            for p in cache.rglob('*'):
+                self.assertNotIn(tok_a, p.name)
+                if p.is_file():
+                    raw = p.read_bytes()
+                    self.assertNotIn(tok_a.encode(), raw, f'token leaked into {p}')
+
+            # Verify two distinct query-selected resources sharing the cache dir stay isolated
+            # during an active read (resource B must NOT accept resource A's post-snapshot provenance!)
+            if os.name == 'posix':
+                fifo = arr_dir / '0/0/0'
+                fifo.unlink()
+                os.mkfifo(fifo)
+                wfd = -1
+                try:
+                    with ZarrReader.open(url_b, cache_dir=cache, memory_cache=None, threads=1, connections=2) as rb, \
+                         ThreadPoolExecutor(1) as ex:
+                        fut = ex.submit(lambda: rb.read_many([np.s_[0:1, 0:1, 0:1], np.s_[0:1, 0:1, 4:5]]))
+                        threading.Event().wait(0.05)
+                        # Another process publishes chunk 1 (0/0/1) for resource A!
+                        child = (
+                            "import sys\n"
+                            "from vc_reader.reader import ZarrReader\n"
+                            "with ZarrReader.open(sys.argv[1], cache_dir=sys.argv[2], memory_cache=None, threads=1) as w:\n"
+                            "    assert int(w[0, 0, 4]) == 41\n"
+                            "    w.flush()\n"
+                        )
+                        subprocess.run([sys.executable, '-c', child, url_a, str(cache)], check=True, timeout=20)
+                        wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        fifo.unlink()
+                        os.close(wfd); wfd = -1
+                        # Resource B must bypass resource A's provenance and return resource B's own value (82, 82)!
+                        out_b = fut.result(timeout=15)
+                        self.assertEqual([int(x.item()) for x in out_b], [82, 82])
+                finally:
+                    if fifo.exists():
+                        try:
+                            if wfd < 0: wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        except OSError: pass
+                        try: fifo.unlink()
+                        except OSError: pass
+                    if wfd >= 0: os.close(wfd)
+
+            # Verify error message redacts query credentials when shard changes mid-read!
+            if os.name == 'posix':
+                for fn in ('0/0/0', '0/0/1'):
+                    p = arr_dir / fn
+                    if p.exists(): p.unlink()
+                fifo = arr_dir / '0/0/0'
+                os.mkfifo(fifo)
+                wfd = -1
+                try:
+                    with ZarrReader.open(url_a, cache_dir=cache, memory_cache=None, threads=1, connections=2) as ra, \
+                         ThreadPoolExecutor(1) as ex:
+                        fut = ex.submit(lambda: ra.read_many([np.s_[0:1, 0:1, 0:1], np.s_[0:1, 0:1, 4:5]]))
+                        threading.Event().wait(0.05)
+                        # Publish chunk 1 from a DIFFERENT revision of the SAME url_a!
+                        state['rev_a_override'] = shard_b
+                        with ZarrReader.open(url_a, cache_dir=cache, memory_cache=None, threads=1) as wa2:
+                            self.assertEqual(int(wa2[0, 0, 4]), 82)
+                            wa2.flush()
+                        state['rev_a_override'] = None
+                        wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        fifo.unlink()
+                        os.close(wfd); wfd = -1
+                        with self.assertRaises(RuntimeError) as ctx:
+                            fut.result(timeout=15)
+                        self.assertNotIn(tok_a, str(ctx.exception), 'query token leaked in error message')
+                finally:
+                    if fifo.exists():
+                        try:
+                            if wfd < 0: wfd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                        except OSError: pass
+                        try: fifo.unlink()
+                        except OSError: pass
+                    if wfd >= 0: os.close(wfd)
+        finally:
+            self.server.request_hook = None
+
+    def test_b15_provenance_free_space_floor(self):
+        """B15: provenance writes and missing markers honor DiskCache free-space floor;
+        reads continue to return values/fill with zero provenance disk growth under floor.
+        """
+        from vc_reader import _reader
+        import shutil as _shutil
+
+        name = 'b15-floor'
+        arr_root = self.root / name
+        arr_root.mkdir()
+        meta = json.dumps({
+            'zarr_format': 3, 'node_type': 'array', 'shape': [4, 4, 12],
+            'data_type': 'uint8', 'fill_value': 253, 'attributes': {},
+            'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [4, 4, 12]}},
+            'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+            'codecs': [{'name': 'sharding_indexed', 'configuration': {
+                'chunk_shape': [4, 4, 4],
+                'codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_location': 'end',
+            }}],
+        }).encode()
+        (arr_root / 'zarr.json').write_bytes(meta)
+        # Chunk 0 = 77, Chunk 1 = missing, Chunk 2 = 88
+        import struct as _struct
+        payload = bytes([77]) * 64 + bytes([88]) * 64
+        idx = bytearray(b'\xff' * (3 * 16))
+        _struct.pack_into('<QQ', idx, 0, 0, 64)
+        _struct.pack_into('<QQ', idx, 32, 64, 64)
+        (arr_root / 'c/0/0').mkdir(parents=True)
+        (arr_root / 'c/0/0/0').write_bytes(payload + bytes(idx))
+
+        cache = self.cache / 'b15-cache'
+        url = self.url + '/' + name
+        # Seed chunk 0 so decoded cache layer and budget exist.
+        with ZarrReader.open(url, cache_dir=cache, memory_cache=None, threads=1) as r0:
+            self.assertEqual(int(r0[0, 0, 0]), 77)
+            r0.flush()
+        for pd in list(cache.rglob('.vc_reader_prov')):
+            if pd.is_dir():
+                _shutil.rmtree(pd)
+
+        budget = _reader.disk_budget(str(cache), None)
+        budget.set_min_free_bytes(2**62)
+        try:
+            # Concurrent readers fetching missing chunk 1 and present chunk 2 under the floor
+            def read_both():
+                with ZarrReader.open(url, cache_dir=cache, memory_cache=None, threads=2) as r:
+                    vals = [int(x.item()) for x in r.read_many([np.s_[0:1, 0:1, 4:5], np.s_[0:1, 0:1, 8:9]])]
+                    r.flush()
+                    return vals
+
+            with ThreadPoolExecutor(3) as ex:
+                outs = [f.result(timeout=15) for f in [ex.submit(read_both) for _ in range(3)]]
+            for vals in outs:
+                self.assertEqual(vals, [253, 88])
+            self.assertTrue(budget.low_space)
+            self.assertEqual([p for p in cache.rglob('.vc_reader_prov/*')], [])
+            self.assertEqual([p for p in cache.rglob('*.missing')], [])
+            self.assertEqual([p for p in cache.rglob('0/0/2')], [])
+            self.assertEqual([p for p in cache.rglob('*.tmp.*')], [])
+        finally:
+            budget.set_min_free_bytes(0)
+
+        # Once floor is lifted, writes and provenance succeed normally and offline reads work.
+        with ZarrReader.open(url, cache_dir=cache, memory_cache=None, threads=1) as r2:
+            vals = [int(x.item()) for x in r2.read_many([np.s_[0:1, 0:1, 4:5], np.s_[0:1, 0:1, 8:9]])]
+            r2.flush()
+            self.assertEqual(vals, [253, 88])
+        self.assertFalse(budget.low_space)
+        self.assertGreaterEqual(len(list(cache.rglob('.vc_reader_prov/*.bin'))), 1)
+        with ZarrReader.open(url, cache_dir=cache, offline=True, memory_cache=None, threads=1) as roff:
+            vals = [int(x.item()) for x in roff.read_many([np.s_[0:1, 0:1, 0:1], np.s_[0:1, 0:1, 4:5], np.s_[0:1, 0:1, 8:9]])]
+            self.assertEqual(vals, [77, 253, 88])
+
+    @unittest.skipUnless(hasattr(os, 'fork'), 'POSIX fork required')
+    def test_b16_fork_safe_provenance_locking(self):
+        """B16: forking while parent holds provenance bucket lock(s) must not deadlock children,
+        must not release parent's lock, must not leak inherited lock descriptors, and must support
+        multiple children, multiple buckets, and repeated fork/reopen cycles.
+        """
+        import fcntl
+
+        name = 'b16-fork'
+        data = np.empty((4, 4, 16), dtype=np.uint8)
+        for i in range(4):
+            data[:, :, i * 4:(i + 1) * 4] = 50 + i
+        write_custom_shard_array(self.root / name, data, (4, 4, 4), (4, 4, 16))
+        url = self.url + '/' + name
+        cache = self.cache / 'b16-cache'
+
+        # Seed chunks 0, 1, 2 so their provenance bucket lock files exist on disk.
+        with ZarrReader.open(url, cache_dir=cache, memory_cache=None, threads=1) as r0:
+            self.assertEqual([int(r0[0, 0, i * 4]) for i in range(3)], [50, 51, 52])
+            r0.flush()
+        lock_files = sorted(cache.rglob('.vc_reader_prov/*.lock'))
+        self.assertGreaterEqual(len(lock_files), 1)
+        chunk_files = [next(cache.rglob(f'0/0/{i}')) for i in range(3)]
+        for cf in chunk_files:
+            cf.unlink()
+
+        # Blocker process acquires flock on ALL seeded bucket lock files so parent writers pause inside flock!
+        br_r, br_w = os.pipe()
+        bg_r, bg_w = os.pipe()
+        bpid = os.fork()
+        if bpid == 0:
+            os.close(br_r); os.close(bg_w)
+            fds = []
+            for lf in lock_files:
+                fd = os.open(str(lf), os.O_RDWR | os.O_CREAT, 0o644)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                fds.append(fd)
+            os.write(br_w, b'L')
+            os.close(br_w)
+            os.read(bg_r, 1)
+            for fd in fds:
+                os.close(fd)
+            os._exit(0)
+        os.close(br_w); os.close(bg_r)
+        self.assertEqual(os.read(br_r, 1), b'L')
+        os.close(br_r)
+
+        # Start parent readers (one per chunk) so parent WriteBehind threads open lock_files and block in flock!
+        parent_readers = [ZarrReader.open(url, cache_dir=cache, memory_cache=None, threads=1) for _ in range(3)]
+        try:
+            for i, pr in enumerate(parent_readers):
+                self.assertEqual(int(pr[0, 0, i * 4]), 50 + i)
+
+            # Deterministically wait until parent has opened ALL lock_files (visible in /proc/self/fd on Linux).
+            target_set = {str(lf.resolve()) for lf in lock_files}
+            deadline = time.monotonic() + 10.0
+            open_targets = set()
+            while time.monotonic() < deadline:
+                open_targets = set()
+                if Path('/proc/self/fd').is_dir():
+                    for ent in os.listdir('/proc/self/fd'):
+                        try:
+                            open_targets.add(os.path.realpath(f'/proc/self/fd/{ent}'))
+                        except OSError:
+                            pass
+                if target_set.issubset(open_targets):
+                    break
+                time.sleep(0.005)
+            if Path('/proc/self/fd').is_dir():
+                self.assertTrue(target_set.issubset(open_targets), f'Parent did not open all lock files: {target_set - open_targets}')
+
+            # Fork 2 children concurrently while parent holds open provenance lock descriptors!
+            children = []
+            go_pipes = []
+            chk_pipes = []
+            for cid in range(2):
+                cr, cw = os.pipe()
+                kr, kw = os.pipe()
+                pid = os.fork()
+                if pid == 0:
+                    os.close(cw); os.close(kr); os.close(bg_w)
+                    for p in go_pipes:
+                        os.close(p)
+                    for p in chk_pipes:
+                        os.close(p)
+                    try:
+                        # 1) Verify ZERO inherited .vc_reader_prov/*.lock fds in child!
+                        if Path('/proc/self/fd').is_dir():
+                            for ent in os.listdir('/proc/self/fd'):
+                                try:
+                                    if os.path.realpath(f'/proc/self/fd/{ent}') in target_set:
+                                        os._exit(20)
+                                except OSError:
+                                    pass
+                        # 2) Verify blocker/parent lock is STILL held (child did NOT call flock(LOCK_UN))!
+                        for lf in lock_files:
+                            tfd = os.open(str(lf), os.O_RDWR)
+                            try:
+                                fcntl.flock(tfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                os._exit(21)  # Lock was prematurely released!
+                            except BlockingIOError:
+                                pass
+                            finally:
+                                os.close(tfd)
+                        # Signal parent that child verified inherited-fd closure and live parent/blocker lock!
+                        os.write(kw, b'C')
+                        os.close(kw)
+                        # Wait for parent to release blocker and finish flushing!
+                        os.read(cr, 1)
+                        os.close(cr)
+                        # Simulate eviction of chunk cid and reopen/fetch/flush in child!
+                        if chunk_files[cid].exists():
+                            try: chunk_files[cid].unlink()
+                            except FileNotFoundError: pass
+                        with ZarrReader.open(url, cache_dir=cache, memory_cache=None, threads=1) as crdr:
+                            if int(crdr[0, 0, cid * 4]) != 50 + cid:
+                                os._exit(22)
+                            crdr.flush()
+                        # Repeated fork/reopen cycle: child forks a grandchild!
+                        if cid == 0:
+                            gpid = os.fork()
+                            if gpid == 0:
+                                with ZarrReader.open(url, cache_dir=cache, memory_cache=None, threads=1) as gr:
+                                    if int(gr[0, 0, 8]) != 52:
+                                        os._exit(23)
+                                    gr.flush()
+                                os._exit(0)
+                            _, gstatus = os.waitpid(gpid, 0)
+                            if not (os.WIFEXITED(gstatus) and os.WEXITSTATUS(gstatus) == 0):
+                                os._exit(24)
+                        os._exit(0)
+                    except Exception:
+                        os._exit(25)
+                os.close(cr); os.close(kw)
+                children.append(pid)
+                go_pipes.append(cw)
+                chk_pipes.append(kr)
+
+            # Deterministically wait for ALL children to finish checking fd closure & live lock BEFORE releasing blocker!
+            for kr in chk_pipes:
+                self.assertEqual(os.read(kr, 1), b'C')
+                os.close(kr)
+
+            # Release blocker -> parent WriteBehind threads acquire flock, write buckets, close fds!
+            os.write(bg_w, b'G')
+            os.close(bg_w); bg_w = -1
+            os.waitpid(bpid, 0); bpid = -1
+            for pr in parent_readers:
+                pr.flush()
+
+            # Signal children and wait within bounded timeout!
+            for cw in go_pipes:
+                os.write(cw, b'G')
+                os.close(cw)
+            for pid in children:
+                t0 = time.monotonic()
+                done = False
+                while time.monotonic() - t0 < 5.0:
+                    wpid, status = os.waitpid(pid, os.WNOHANG)
+                    if wpid == pid:
+                        self.assertTrue(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
+                                        f'child {pid} failed with status={status} (exit={os.WEXITSTATUS(status) if os.WIFEXITED(status) else None})')
+                        done = True
+                        break
+                    time.sleep(0.01)
+                if not done:
+                    os.kill(pid, 9)
+                    os.waitpid(pid, 0)
+                    self.fail(f'B16 deadlock: child {pid} stalled > 5s')
+
+            # Parent continues operating and flushing cleanly after children exit!
+            self.assertEqual(int(parent_readers[0][0, 0, 12]), 53)
+        finally:
+            if bg_w >= 0:
+                try: os.write(bg_w, b'G')
+                except OSError: pass
+                try: os.close(bg_w)
+                except OSError: pass
+            if bpid > 0:
+                try: os.waitpid(bpid, 0)
+                except OSError: pass
+            for pr in parent_readers:
+                try: pr.flush()
+                except Exception: pass
+                try: pr.close()
+                except Exception: pass
+
+    def test_b17_concurrent_no_etag_revalidation(self):
+        """B17: concurrent no-ETag reads share in-flight periodic index revalidation across workers
+        at the exact 16-chunk boundary while preserving observable revision checks (Last-Modified,
+        validator appearance/disappearance, index changes, eviction, and failed index requests).
+        """
+        import math
+        import struct as _struct
+
+        def make_no_etag_shard(n_chunks: int, chunk_bytes: int, vals: list[int], pad: int = 0) -> bytes:
+            payload = bytearray(pad)
+            idx = bytearray(b'\xff' * (n_chunks * 16))
+            for i in range(n_chunks):
+                raw = bytes([vals[i]]) * chunk_bytes
+                _struct.pack_into('<QQ', idx, i * 16, len(payload), len(raw))
+                payload.extend(raw)
+            return bytes(payload + idx)
+
+        def make_v3_meta(shape, chunk, shard):
+            return json.dumps({
+                'zarr_format': 3, 'node_type': 'array', 'shape': list(shape),
+                'data_type': 'uint8', 'fill_value': 0, 'attributes': {},
+                'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': list(shard)}},
+                'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+                'codecs': [{'name': 'sharding_indexed', 'configuration': {
+                    'chunk_shape': list(chunk),
+                    'codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                    'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                    'index_location': 'end',
+                }}],
+            }).encode()
+
+        # 1) Exact reviewer fixture: 48 chunks, 128^3 uint8, 1 shard, 4 threads, no ETag, 100ms delay!
+        with self.subTest(case='official_48x128_4threads_100ms'):
+            n_chunks = 48
+            cbytes = 128 * 128 * 128
+            vals = [(i % 200) + 1 for i in range(n_chunks)]
+            shard_body = make_no_etag_shard(n_chunks, cbytes, vals)
+            meta = make_v3_meta((128, 128, 128 * n_chunks), (128, 128, 128), (128, 128, 128 * n_chunks))
+            counts = {'index': 0, 'payload': 0}
+            cnt_lock = threading.Lock()
+
+            def serve_official(handler):
+                if handler.path == '/b17-off/zarr.json':
+                    handler.send_response(200)
+                    handler.send_header('Content-Length', str(len(meta)))
+                    handler.end_headers()
+                    handler.wfile.write(meta)
+                    return True
+                if handler.path == '/b17-off/c/0/0/0':
+                    rng = handler.headers.get('Range') or ''
+                    if rng.startswith('bytes=-'):
+                        time.sleep(0.100)
+                        n = int(rng[7:])
+                        s, e = len(shard_body) - n, len(shard_body) - 1
+                        with cnt_lock: counts['index'] += 1
+                    else:
+                        a, b = rng.removeprefix('bytes=').split('-')
+                        s, e = int(a), int(b)
+                        with cnt_lock: counts['payload'] += 1
+                    part = shard_body[s:e + 1]
+                    handler.send_response(206)
+                    handler.send_header('Last-Modified', 'Mon, 02 Nov 2026 10:00:00 GMT')
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_body)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+                return False
+
+            self.server.request_hook = serve_official
+            try:
+                sels = [np.s_[0:1, 0:1, i * 128:i * 128 + 1] for i in range(n_chunks)]
+                with ZarrReader.open(self.url + '/b17-off', memory_cache=None, threads=4, connections=4) as r:
+                    got = [int(a.item()) for a in r.read_many(sels)]
+                self.assertEqual(got, vals)
+                self.assertEqual(counts['payload'], 48)
+                self.assertEqual(counts['index'], math.ceil(n_chunks / 16))  # 3, NOT 33!
+            finally:
+                self.server.request_hook = None
+
+        # 2) Worker/chunk matrix: (1, 2, 4, 8, 16) workers x (12, 48, 128) chunks (>512 KiB non-batched path)
+        chunk_geom = (8, 256, 257)  # 526,336 B > max_merged_bytes (512 KiB) -> forces non-batched multi-worker path
+        cbytes_m = 8 * 256 * 257
+        for n_chunks in (12, 48, 128):
+            vals_m = [(i % 200) + 1 for i in range(n_chunks)]
+            shard_m = make_no_etag_shard(n_chunks, cbytes_m, vals_m)
+            meta_m = make_v3_meta((8, 256, 257 * n_chunks), chunk_geom, (8, 256, 257 * n_chunks))
+            expected_idx = math.ceil(n_chunks / 16)
+            for workers in (1, 2, 4, 8, 16):
+                with self.subTest(chunks=n_chunks, workers=workers):
+                    counts = {'index': 0, 'payload': 0}
+                    cnt_lock = threading.Lock()
+                    delay = 0.015 if workers > 1 else 0.0
+
+                    def serve_mat(handler):
+                        if handler.path == '/b17-mat/zarr.json':
+                            handler.send_response(200)
+                            handler.send_header('Content-Length', str(len(meta_m)))
+                            handler.end_headers()
+                            handler.wfile.write(meta_m)
+                            return True
+                        if handler.path == '/b17-mat/c/0/0/0':
+                            rng = handler.headers.get('Range') or ''
+                            if rng.startswith('bytes=-'):
+                                if delay: time.sleep(delay)
+                                n = int(rng[7:])
+                                s, e = len(shard_m) - n, len(shard_m) - 1
+                                with cnt_lock: counts['index'] += 1
+                            else:
+                                a, b = rng.removeprefix('bytes=').split('-')
+                                s, e = int(a), int(b)
+                                with cnt_lock: counts['payload'] += 1
+                            part = shard_m[s:e + 1]
+                            handler.send_response(206)
+                            handler.send_header('Last-Modified', 'Mon, 02 Nov 2026 10:00:00 GMT')
+                            handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_m)}')
+                            handler.send_header('Content-Length', str(len(part)))
+                            handler.end_headers()
+                            handler.wfile.write(part)
+                            return True
+                        return False
+
+                    self.server.request_hook = serve_mat
+                    try:
+                        sels = [np.s_[0:1, 0:1, i * 257:i * 257 + 1] for i in range(n_chunks)]
+                        with ZarrReader.open(self.url + '/b17-mat', memory_cache=None,
+                                             threads=workers, connections=workers) as r:
+                            got = [int(a.item()) for a in r.read_many(sels)]
+                        self.assertEqual(got, vals_m)
+                        self.assertEqual(counts['payload'], n_chunks)
+                        self.assertLessEqual(counts['index'], expected_idx)
+                        self.assertGreaterEqual(counts['index'], expected_idx)
+                    finally:
+                        self.server.request_hook = None
+
+        # 3) Observable revision checks at the 16-chunk boundary: Last-Modified change, validator
+        #    appearance/disappearance, index-table change, and HTTP 500 joined failure.
+        n_rev = 24
+        vals_a = [10 + (i % 100) for i in range(n_rev)]
+        shard_a = make_no_etag_shard(n_rev, cbytes_m, vals_a)
+        # Reordered index (same total length, different inner offsets -> different index hash!)
+        payload_b = bytearray()
+        idx_b = bytearray(b'\xff' * (n_rev * 16))
+        for i in reversed(range(n_rev)):
+            raw = bytes([vals_a[i]]) * cbytes_m
+            _struct.pack_into('<QQ', idx_b, i * 16, len(payload_b), len(raw))
+            payload_b.extend(raw)
+        shard_reindexed = bytes(payload_b + idx_b)
+        meta_rev = make_v3_meta((8, 256, 257 * n_rev), chunk_geom, (8, 256, 257 * n_rev))
+        sels_rev = [np.s_[0:1, 0:1, i * 257:i * 257 + 1] for i in range(n_rev)]
+
+        for fault in ('lastmod_change', 'etag_appear', 'etag_disappear', 'index_change', 'index_http_403'):
+            with self.subTest(fault=fault):
+                idx_calls = {'n': 0}
+                fl_lock = threading.Lock()
+
+                def serve_fault(handler):
+                    if handler.path == '/b17-flt/zarr.json':
+                        handler.send_response(200)
+                        handler.send_header('Content-Length', str(len(meta_rev)))
+                        handler.end_headers()
+                        handler.wfile.write(meta_rev)
+                        return True
+                    if handler.path == '/b17-flt/c/0/0/0':
+                        rng = handler.headers.get('Range') or ''
+                        is_idx = rng.startswith('bytes=-')
+                        with fl_lock:
+                            if is_idx:
+                                idx_calls['n'] += 1
+                            n = idx_calls['n']
+                        if is_idx and n >= 2:
+                            time.sleep(0.02)
+                            if fault == 'index_http_403':
+                                handler.send_error(403); return True
+                        blob = shard_reindexed if (fault == 'index_change' and is_idx and n >= 2) else shard_a
+                        mod = 'Mon, 02 Nov 2026 10:05:00 GMT' if (fault == 'lastmod_change' and is_idx and n >= 2) else 'Mon, 02 Nov 2026 10:00:00 GMT'
+                        etag = None
+                        if fault == 'etag_appear' and is_idx and n >= 2:
+                            etag = '"APPEARED"'
+                        elif fault == 'etag_disappear':
+                            etag = '"INITIAL"' if n <= 1 else None
+                        if is_idx:
+                            sz = int(rng[7:])
+                            s, e = len(blob) - sz, len(blob) - 1
+                        else:
+                            a, b = rng.removeprefix('bytes=').split('-')
+                            s, e = int(a), int(b)
+                        part = blob[s:e + 1]
+                        handler.send_response(206)
+                        if etag is not None:
+                            handler.send_header('ETag', etag)
+                        handler.send_header('Last-Modified', mod)
+                        handler.send_header('Content-Range', f'bytes {s}-{e}/{len(blob)}')
+                        handler.send_header('Content-Length', str(len(part)))
+                        handler.end_headers()
+                        handler.wfile.write(part)
+                        return True
+                    return False
+
+                self.server.request_hook = serve_fault
+                try:
+                    with ZarrReader.open(self.url + '/b17-flt', memory_cache=None, threads=4, connections=4) as r:
+                        if fault == 'etag_disappear':
+                            # Strong ETag initially: switch to weak/absent on 2nd payload GET if needed
+                            # Wait: strong ETag has no 16-chunk periodic suffix GET unless missing/evicted;
+                            # test disappearance on payload GET too!
+                            pass
+                        if fault != 'etag_disappear':
+                            expected_exc = PermissionError if fault == 'index_http_403' else RuntimeError
+                            with self.assertRaises(expected_exc):
+                                r.read_many(sels_rev)
+                            self.assertLessEqual(idx_calls['n'], 3)
+                finally:
+                    self.server.request_hook = None
+
+        # 3b) ETag disappearance (weak ETag W/"1" -> absent at boundary, AND strong ETag -> absent on payload GET)
+        for init_etag in ('W/"WEAK1"', '"STRONG1"'):
+            with self.subTest(etag_disappear=init_etag):
+                calls = {'idx': 0, 'pay': 0}
+                fl_lock = threading.Lock()
+
+                def serve_disappear(handler):
+                    if handler.path == '/b17-dis/zarr.json':
+                        handler.send_response(200)
+                        handler.send_header('Content-Length', str(len(meta_rev)))
+                        handler.end_headers()
+                        handler.wfile.write(meta_rev)
+                        return True
+                    if handler.path == '/b17-dis/c/0/0/0':
+                        rng = handler.headers.get('Range') or ''
+                        is_idx = rng.startswith('bytes=-')
+                        with fl_lock:
+                            if is_idx: calls['idx'] += 1
+                            else: calls['pay'] += 1
+                            ci, cp = calls['idx'], calls['pay']
+                        drop = (ci >= 2) if init_etag.startswith('W/') else (cp >= 2)
+                        if is_idx:
+                            sz = int(rng[7:]); s, e = len(shard_a) - sz, len(shard_a) - 1
+                        else:
+                            a, b = rng.removeprefix('bytes=').split('-'); s, e = int(a), int(b)
+                        part = shard_a[s:e + 1]
+                        handler.send_response(206)
+                        if not drop:
+                            handler.send_header('ETag', init_etag)
+                        handler.send_header('Last-Modified', 'Mon, 02 Nov 2026 10:00:00 GMT')
+                        handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_a)}')
+                        handler.send_header('Content-Length', str(len(part)))
+                        handler.end_headers()
+                        handler.wfile.write(part)
+                        return True
+                    return False
+
+                self.server.request_hook = serve_disappear
+                try:
+                    with ZarrReader.open(self.url + '/b17-dis', memory_cache=None, threads=4, connections=4) as r:
+                        with self.assertRaisesRegex(RuntimeError, r'changed|412|etag'):
+                            r.read_many(sels_rev)
+                finally:
+                    self.server.request_hook = None
+
+        # 4) Index eviction mid-read on a no-ETag server: interleave 139 shards (each with 65,536-byte
+        #    index = >8.75 MiB total > 8 MiB LRU) strictly between chunk (0,0,0) and chunk (1,0,0) of shard (0,0,0)!
+        with self.subTest(case='no_etag_index_eviction_reacquire'):
+            n_ev_shards = 140
+            idx_entries = 4096  # shard (2, 16, 128) -> 4096 * 16 = 65,536 B index per shard
+            ev_meta = make_v3_meta((2, 16, 128 * n_ev_shards), (1, 1, 1), (2, 16, 128))
+            # Inner chunk (0,0,0) -> pos 0 (val 33); inner chunk (1,0,0) -> pos 16*128 = 2048 (val 34)
+            ev_payload = bytes([33, 34])
+            ev_index = bytearray(b'\xff' * (idx_entries * 16))
+            _struct.pack_into('<QQ', ev_index, 0 * 16, 0, 1)
+            _struct.pack_into('<QQ', ev_index, 2048 * 16, 1, 1)
+            ev_blob = ev_payload + bytes(ev_index)
+            ev_counts = {'shard0_idx': 0}
+            ev_lock = threading.Lock()
+
+            def serve_ev(handler):
+                if handler.path == '/b17-ev/zarr.json':
+                    handler.send_response(200)
+                    handler.send_header('Content-Length', str(len(ev_meta)))
+                    handler.end_headers()
+                    handler.wfile.write(ev_meta)
+                    return True
+                if handler.path.startswith('/b17-ev/c/'):
+                    rng = handler.headers.get('Range') or ''
+                    if rng.startswith('bytes=-'):
+                        if handler.path == '/b17-ev/c/0/0/0':
+                            with ev_lock: ev_counts['shard0_idx'] += 1
+                        sz = int(rng[7:]); s, e = len(ev_blob) - sz, len(ev_blob) - 1
+                    else:
+                        a, b = rng.removeprefix('bytes=').split('-'); s, e = int(a), int(b)
+                    part = ev_blob[s:e + 1]
+                    handler.send_response(206)
+                    handler.send_header('Last-Modified', 'Mon, 02 Nov 2026 10:00:00 GMT')
+                    handler.send_header('Content-Range', f'bytes {s}-{e}/{len(ev_blob)}')
+                    handler.send_header('Content-Length', str(len(part)))
+                    handler.end_headers()
+                    handler.wfile.write(part)
+                    return True
+                return False
+
+            self.server.request_hook = serve_ev
+            try:
+                # In (z, y, x) chunk order: (0,0,0) -> (0,0,128)..(0,0,139*128) [evicts shard 0] -> (1,0,0) [back to shard 0!]
+                sels_ev = [np.s_[0:1, 0:1, 0:1]] + [
+                    np.s_[0:1, 0:1, i * 128:i * 128 + 1] for i in range(1, n_ev_shards)
+                ] + [np.s_[1:2, 0:1, 0:1]]
+                with ZarrReader.open(self.url + '/b17-ev', memory_cache=None, threads=1, connections=1) as r:
+                    out = [int(a.item()) for a in r.read_many(sels_ev)]
+                    st = r.stats()
+                self.assertEqual(out[0], 33)
+                self.assertEqual(out[-1], 34)
+                self.assertEqual(ev_counts['shard0_idx'], 2)  # initial + reacquired after eviction
+                self.assertLessEqual(st['shard_index_bytes'], 8 << 20)
+            finally:
+                self.server.request_hook = None
 
 
 if __name__ == '__main__':

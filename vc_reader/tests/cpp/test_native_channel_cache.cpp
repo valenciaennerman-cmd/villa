@@ -407,7 +407,7 @@ int main()
                     }
                     std::size_t s = 0, e = obj.data.size() - 1;
                     int code = 200;
-                    std::string extra = "ETag: " + obj.etag + "\r\n";
+                    std::string extra = obj.etag.empty() ? std::string{} : ("ETag: " + obj.etag + "\r\n");
                     if (!range_hdr.empty()) {
                         code = 206;
                         const auto sp = range_hdr.substr(6);
@@ -626,6 +626,381 @@ int main()
                 fut.get();
                 require(out0[0] == 10 && out0[4] == 11 && out1[0] == 10 && out1[4] == 11,
                     "compatible cached channel 0 + remote channel 1 must succeed without re-fetching channel 0");
+            }
+
+            // Phase 7 native regressions (B12, B14, B15, B16, B17):
+            // 1) B12: InflightRenameGuard tracks temp-file (device, inode) without poisoning competing writers.
+            {
+                const auto b12_dir = root / "b12-visibility";
+                fs::create_directories(b12_dir);
+                const std::string sp = "http://127.0.0.1:9/arr/c/0/0/0";
+                auto prov_a = make_prov(sp, "\"A\"", 1024);
+                auto prov_b = make_prov(sp, "\"B\"", 1024);
+
+                // Competing writer publishes destination file BEFORE snapshot.
+                const auto dest = b12_dir / "0.0.2";
+                vcr::platform::FileStat dest_st{};
+                vcr::atomic_write(dest.string(), reinterpret_cast<const std::uint8_t*>("AAAA"), 4,
+                                  [&](const vcr::platform::FileStat& st) { dest_st = st; });
+                const auto digest_a = vcr::hash_bytes_128(reinterpret_cast<const std::uint8_t*>("AAAA"), 4);
+                vcr::record_disk_provenance(b12_dir.string(), dest_st, sp, "0.0.2", false, prov_a, true, digest_a);
+
+                // Snapshot after competing writer published destination.
+                const auto snap_seq = vcr::DiskProvenanceRegistry::instance().current_publish_seq();
+                const auto snap_ns = vcr::current_realtime_ns();
+
+                // Original writer stages a separate temp file and arms InflightRenameGuard before rename.
+                vcr::AtomicFile staged(dest.string());
+                staged.write(reinterpret_cast<const std::uint8_t*>("BBBB"), 4);
+                vcr::platform::FileStat staged_st{};
+                require(vcr::platform::fstat(staged.fd(), staged_st) == 0 && staged_st.inode != 0,
+                        "staged temp file fstat");
+                require(staged_st.inode != dest_st.inode, "temp file and destination must have distinct inodes");
+
+                vcr::DiskProvenanceRegistry::InflightRenameGuard guard;
+                guard.arm(staged_st);
+
+                // Competing destination file MUST remain pre-existing while original writer is paused before rename!
+                require(!vcr::disk_entry_published_after(b12_dir.string(), dest_st, sp, "0.0.2", false, snap_seq, snap_ns),
+                        "paused pre-rename writer must not mark competing pre-existing file as post-snapshot");
+
+                // The staged inode itself IS classified as post-snapshot as soon as visible (even before L1 commit).
+                require(vcr::disk_entry_published_after(b12_dir.string(), staged_st, sp, "0.0.2", false, snap_seq, snap_ns),
+                        "in-flight renamed inode must be classified as post-snapshot");
+
+                // Publish staged file and atomically commit L1 + disarm guard.
+                vcr::platform::FileStat pub_st{};
+                require(staged.publish(false, &pub_st), "staged publish");
+                const auto digest_b = vcr::hash_bytes_128(reinterpret_cast<const std::uint8_t*>("BBBB"), 4);
+                vcr::record_disk_provenance(b12_dir.string(), pub_st, sp, "0.0.2", false, prov_b, true, digest_b, {}, &guard);
+
+                // Post-snapshot published file remains classified as post-snapshot with rev B provenance.
+                require(vcr::disk_entry_published_after(b12_dir.string(), pub_st, sp, "0.0.2", false, snap_seq, snap_ns),
+                        "post-snapshot published file must be classified as published_after");
+                auto got = vcr::lookup_disk_provenance(b12_dir.string(), pub_st, sp, "0.0.2", false, &digest_b);
+                require(got && got->etag == "\"B\"", "post-snapshot file must resolve to rev B provenance");
+
+                // 1b) B12 L2 bucket eviction watermark: evicting post-snapshot entries must keep
+                //     evicted_max_published_ns > snap_ns so disk_entry_published_after fails closed.
+                const auto b12_evict_dir = root / "b12-evict";
+                fs::create_directories(b12_evict_dir);
+                const auto evict_sid = vcr::persisted_shard_id(sp);
+                auto bucket_of_key = [&](const std::string& ck) -> std::size_t {
+                    std::vector<std::uint8_t> buf;
+                    buf.insert(buf.end(), evict_sid.begin(), evict_sid.end());
+                    buf.push_back(0);
+                    buf.insert(buf.end(), ck.begin(), ck.end());
+                    buf.push_back(0);
+                    return static_cast<std::size_t>(vcr::hash_bytes_128(buf.data(), buf.size())[0] & 0xFFu);
+                };
+                std::vector<std::string> same_bucket_keys;
+                for (int cand = 0; same_bucket_keys.size() < 132; ++cand) {
+                    std::string ck = "ev_" + std::to_string(cand);
+                    if (bucket_of_key(ck) == 0)
+                        same_bucket_keys.push_back(std::move(ck));
+                }
+                const std::int64_t ev_snap_ns = 1'000'000'000LL;
+                const std::uint64_t ev_snap_seq = vcr::DiskProvenanceRegistry::instance().current_publish_seq();
+                vcr::platform::FileStat first_ev_st{};
+                for (std::size_t i = 0; i < same_bucket_keys.size(); ++i) {
+                    vcr::platform::FileStat est{};
+                    est.device = 77;
+                    est.inode = 900000 + i;
+                    est.size = 4;
+                    // Coarse-jiffy file timestamp (5 ms before ev_snap_ns) so ctime alone says pre-existing
+                    // and ONLY the L2 eviction watermark proves post-snapshot!
+                    est.modified = {0, 995'000'000};
+                    est.changed = {0, 995'000'000};
+                    if (i == 0) first_ev_st = est;
+                    vcr::DiskProvenanceStore::record(
+                        b12_evict_dir.string(), est, sp, same_bucket_keys[i], false, prov_b,
+                        true, digest_b, ev_snap_ns + static_cast<std::int64_t>(i + 10));
+                }
+                const auto ev_meta = vcr::DiskProvenanceStore::lookup_with_time(
+                    b12_evict_dir.string(), first_ev_st, sp, same_bucket_keys[0], false, &digest_b);
+                require(!ev_meta.provenance, "oldest entry beyond 128-entry bucket cap must be evicted");
+                require(ev_meta.bucket_evicted_max_published_ns > ev_snap_ns,
+                        "L2 bucket must persist evicted_max_published_ns watermark");
+                require(vcr::disk_entry_published_after(
+                            b12_evict_dir.string(), first_ev_st, sp, same_bucket_keys[0], false, ev_snap_seq, ev_snap_ns),
+                        "evicted post-snapshot L2 entry must still classify as published_after");
+            }
+
+            // 2) B14: SHA-256 shard identity, zero query token persistence, V1/V2 invalidation, redactLocation.
+            {
+                const auto b14_dir = root / "b14-privacy";
+                fs::create_directories(b14_dir);
+                const std::string token1 = "SYNTH_SECRET_NATIVE_ALPHA_111";
+                const std::string token2 = "SYNTH_SECRET_NATIVE_BETA_222";
+                const std::string sp1 = "https://user:pass@example.invalid/arr/c/0/0/0?sig=" + token1 + "#frag";
+                const std::string sp2 = "https://user:pass@example.invalid/arr/c/0/0/0?sig=" + token2;
+                require(vcr::redactLocation(sp1) == "https://example.invalid/arr/c/0/0/0", "redactLocation strips userinfo/query/fragment");
+                require(vcr::persisted_shard_id(sp1) != vcr::persisted_shard_id(sp2), "distinct query tokens must produce distinct ShardIds");
+
+                const auto chunk_file = b14_dir / "0.0.0";
+                vcr::platform::FileStat st{};
+                vcr::atomic_write(chunk_file.string(), reinterpret_cast<const std::uint8_t*>("DATA"), 4,
+                                  [&](const vcr::platform::FileStat& s) { st = s; });
+                const auto dg = vcr::hash_bytes_128(reinterpret_cast<const std::uint8_t*>("DATA"), 4);
+                auto p1 = make_prov(sp1, "\"Q1\"", 512);
+                vcr::DiskProvenanceStore::record(b14_dir.string(), st, sp1, "0.0.0", false, p1, true, dg);
+
+                // Verify byte-for-byte absence of synthetic tokens and userinfo across .vc_reader_prov.
+                const auto prov_dir = b14_dir / ".vc_reader_prov";
+                require(fs::is_directory(prov_dir), "V3 provenance dir created");
+                int bin_count = 0;
+                for (const auto& ent : fs::recursive_directory_iterator(prov_dir)) {
+                    require(ent.path().filename().string().find(token1) == std::string::npos, "no token in filename");
+                    if (!ent.is_regular_file()) continue;
+                    std::ifstream in(ent.path(), std::ios::binary);
+                    std::string raw((std::istreambuf_iterator<char>(in)), {});
+                    require(raw.find(token1) == std::string::npos, "no token1 in provenance artifact");
+                    require(raw.find("user:pass") == std::string::npos, "no userinfo in provenance artifact");
+                    if (ent.path().extension() == ".bin") {
+                        require(raw.size() >= 8 && raw.compare(0, 8, "VCRPROV3") == 0, "bucket must use VCRPROV3 magic");
+                        ++bin_count;
+                    }
+                }
+                require(bin_count == 1, "expected 1 V3 bucket file");
+                // Same query matches; distinct query is isolated!
+                auto hit1 = vcr::DiskProvenanceStore::lookup(b14_dir.string(), st, sp1, "0.0.0", false, &dg);
+                auto hit2 = vcr::DiskProvenanceStore::lookup(b14_dir.string(), st, sp2, "0.0.0", false, &dg);
+                require(hit1 && hit1->etag == "\"Q1\"" && hit1->shard_path == sp1, "matching query resolves provenance");
+                require(!hit2, "distinct query resource must not match provenance");
+
+                // Overwrite bucket with legacy VCRPROV2 magic -> must be invalidated on read and replaced with V3 on write!
+                for (const auto& ent : fs::directory_iterator(prov_dir)) {
+                    if (ent.path().extension() == ".bin") {
+                        static constexpr char kLegacyV2[] = "VCRPROV2\x01\x00\x00\x00legacy-raw-url?sig=OLD_TOKEN";
+                        std::ofstream out(ent.path(), std::ios::binary | std::ios::trunc);
+                        out.write(kLegacyV2, static_cast<std::streamsize>(sizeof(kLegacyV2) - 1));
+                    }
+                }
+                require(!vcr::DiskProvenanceStore::lookup(b14_dir.string(), st, sp1, "0.0.0", false, &dg),
+                        "legacy VCRPROV2 bucket must be invalidated on read");
+                vcr::DiskProvenanceStore::record(b14_dir.string(), st, sp1, "0.0.0", false, p1, true, dg);
+                for (const auto& ent : fs::directory_iterator(prov_dir)) {
+                    if (ent.path().extension() == ".bin") {
+                        std::ifstream in(ent.path(), std::ios::binary);
+                        std::string raw((std::istreambuf_iterator<char>(in)), {});
+                        require(raw.compare(0, 8, "VCRPROV3") == 0 && raw.find("OLD_TOKEN") == std::string::npos,
+                                "next write must replace legacy V2 bucket cleanly with V3");
+                    }
+                }
+            }
+
+            // 3) B15: DiskProvenanceStore honors free-space policy for creation and replacement overhead.
+            {
+                const auto b15_dir = root / "b15-space";
+                fs::create_directories(b15_dir);
+                const std::string sp = "http://127.0.0.1:9/b15/c/0/0/0";
+                vcr::platform::FileStat st{};
+                vcr::atomic_write((b15_dir / "0.0.0.missing").string(), nullptr, 0,
+                                  [&](const vcr::platform::FileStat& s) { st = s; });
+                auto prov = make_prov(sp, "\"FS\"", 512);
+                // Deny all writes: must not even create .vc_reader_prov directory!
+                vcr::DiskProvenanceStore::record(b15_dir.string(), st, sp, "0.0.0", true, prov, false, {0, 0}, 0,
+                                                 [](std::size_t) { return false; });
+                require(!fs::exists(b15_dir / ".vc_reader_prov"), "denied free-space check must not create provenance dir");
+
+                // Allow creation (1 record), then set tight limit allowing min_bucket_bytes but refusing replacement size.
+                vcr::DiskProvenanceStore::record(b15_dir.string(), st, sp, "0.0.0", true, prov, false, {0, 0}, 0,
+                                                 [](std::size_t) { return true; });
+                fs::path bin_file;
+                for (const auto& ent : fs::directory_iterator(b15_dir / ".vc_reader_prov"))
+                    if (ent.path().extension() == ".bin") bin_file = ent.path();
+                require(!bin_file.empty() && fs::file_size(bin_file) > 0, "bucket created when space allowed");
+                const auto sz_before = fs::file_size(bin_file);
+                vcr::DiskProvenanceStore::record(b15_dir.string(), st, sp, "0.0.0", true,
+                                                 make_prov(sp, "\"FS-NEW-LONGER-ETAG-VALUE\"", 1024),
+                                                 false, {0, 0}, 0,
+                                                 [&](std::size_t needed) { return needed <= sz_before; });
+                require(fs::file_size(bin_file) == sz_before, "existing bucket untouched when replacement exceeds free-space floor");
+                for (const auto& ent : fs::recursive_directory_iterator(b15_dir / ".vc_reader_prov"))
+                    require(ent.path().filename().string().find(".tmp.") == std::string::npos, "no temp files left behind");
+            }
+
+            // 4) B16: Fork while parent holds provenance bucket flock -> child closes inherited lock fd without releasing parent lock.
+            {
+                const auto b16_dir = root / "b16-fork";
+                fs::create_directories(b16_dir);
+                const std::string sp = "http://127.0.0.1:9/b16/c/0/0/0";
+                vcr::platform::FileStat st{};
+                vcr::atomic_write((b16_dir / "0.0.0").string(), reinterpret_cast<const std::uint8_t*>("FORK"), 4,
+                                  [&](const vcr::platform::FileStat& s) { st = s; });
+                const auto dg = vcr::hash_bytes_128(reinterpret_cast<const std::uint8_t*>("FORK"), 4);
+                auto prov = make_prov(sp, "\"FK\"", 512);
+                // Seed bucket so lock path exists.
+                vcr::DiskProvenanceStore::record(b16_dir.string(), st, sp, "0.0.0", false, prov, true, dg);
+                fs::path lock_file;
+                for (const auto& ent : fs::directory_iterator(b16_dir / ".vc_reader_prov"))
+                    if (ent.path().extension() == ".lock") lock_file = ent.path();
+                require(!lock_file.empty(), "provenance lock file exists");
+
+                // Hold flock from a separate child blocker so parent writer blocks INSIDE flock(lfd, LOCK_EX) with active_lock_fds populated!
+                int blk_ready[2], blk_go[2];
+                require(::pipe(blk_ready) == 0 && ::pipe(blk_go) == 0, "pipes");
+                const pid_t blocker_pid = ::fork();
+                require(blocker_pid >= 0, "fork blocker");
+                if (blocker_pid == 0) {
+                    ::close(blk_ready[0]); ::close(blk_go[1]);
+                    const int bfd = vcr::platform::open_file(lock_file, O_RDWR | O_CREAT, 0644);
+                    if (bfd < 0 || vcr::platform::lock_exclusive(bfd, true) != 0) _exit(2);
+                    char ok = '1';
+                    if (::write(blk_ready[1], &ok, 1) != 1) _exit(3);
+                    char g = 0;
+                    const ssize_t rr = ::read(blk_go[0], &g, 1);
+                    (void)rr;
+                    ::close(bfd);
+                    _exit(0);
+                }
+                ::close(blk_ready[1]); ::close(blk_go[0]);
+                char ok = 0;
+                require(::read(blk_ready[0], &ok, 1) == 1, "blocker locked");
+                ::close(blk_ready[0]);
+
+                // Start parent thread writing provenance -> opens lock_file and blocks on flock(LOCK_EX).
+                std::atomic<bool> parent_writer_done{false};
+                std::thread parent_writer([&] {
+                    vcr::DiskProvenanceStore::record(b16_dir.string(), st, sp, "0.0.0", false, prov, true, dg);
+                    parent_writer_done.store(true);
+                });
+                // Deterministically wait until parent_writer has opened lock_file (visible in /proc/self/fd on Linux).
+                bool opened = false;
+                for (int tries = 0; tries < 500 && !opened; ++tries) {
+                    if (fs::exists("/proc/self/fd")) {
+                        for (const auto& fdent : fs::directory_iterator("/proc/self/fd")) {
+                            std::error_code ec;
+                            const auto target = fs::read_symlink(fdent.path(), ec);
+                            if (!ec && target == lock_file) { opened = true; break; }
+                        }
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        opened = true;
+                    }
+                    if (!opened) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                require(opened, "parent writer opened lock_file");
+
+                int child_go[2];
+                require(::pipe(child_go) == 0, "child_go pipe");
+                const pid_t worker_pid = ::fork();
+                require(worker_pid >= 0, "fork worker");
+                if (worker_pid == 0) {
+                    alarm(5);
+                    ::close(blk_go[1]);
+                    ::close(child_go[1]);
+                    // Verify ZERO inherited .vc_reader_prov/*.lock descriptors in child!
+                    if (fs::exists("/proc/self/fd")) {
+                        for (const auto& fdent : fs::directory_iterator("/proc/self/fd")) {
+                            std::error_code ec;
+                            const auto target = fs::read_symlink(fdent.path(), ec);
+                            if (!ec && target == lock_file) _exit(10);
+                        }
+                    }
+                    char go_byte = 0;
+                    if (::read(child_go[0], &go_byte, 1) != 1) _exit(11);
+                    ::close(child_go[0]);
+                    // Parent has finished and released lock; child MUST acquire lock and complete immediately!
+                    vcr::DiskProvenanceStore::record(b16_dir.string(), st, sp, "0.0.0", false, prov, true, dg);
+                    auto got = vcr::DiskProvenanceStore::lookup(b16_dir.string(), st, sp, "0.0.0", false, &dg);
+                    _exit((got && got->etag == "\"FK\"") ? 0 : 12);
+                }
+                ::close(child_go[0]);
+                // Release blocker -> parent_writer acquires flock, completes write, closes fd.
+                char g = 'g';
+                require(::write(blk_go[1], &g, 1) == 1, "release blocker");
+                ::close(blk_go[1]);
+                int bstatus = 0;
+                while (::waitpid(blocker_pid, &bstatus, 0) < 0 && errno == EINTR) {}
+                parent_writer.join();
+                require(parent_writer_done.load(), "parent writer finished");
+
+                // Signal worker child and verify bounded completion!
+                require(::write(child_go[1], &g, 1) == 1, "signal worker child");
+                ::close(child_go[1]);
+                int wstatus = 0;
+                while (::waitpid(worker_pid, &wstatus, 0) < 0 && errno == EINTR) {}
+                require(WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0,
+                        "forked child must close inherited flock fd and finish provenance publication");
+            }
+
+            // 5) B17: Joined failure on periodic no-ETag revalidation boundary (no hang, no stampede).
+            {
+                LoopbackShardServer srv;
+                const std::size_t n_chunks = 24;
+                const auto shard_body = build_shard({7}, n_chunks, 4);
+                srv.put("/b17/c/0/0/0/0", shard_body, ""); // empty ETag -> no-ETag path!
+                std::atomic<int> suffix_calls{0};
+                srv.before_range = [&](const std::string& p, const std::string& rng) -> int {
+                    if (p == "/b17/c/0/0/0/0" && rng.rfind("bytes=-", 0) == 0) {
+                        const int call = ++suffix_calls;
+                        if (call >= 2) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                            return 500;
+                        }
+                    }
+                    return 0;
+                };
+                vcr::ArraySpec spec;
+                spec.shape = {1, 1, 1, static_cast<std::int64_t>(n_chunks * 4)};
+                spec.chunks = {1, 1, 1, 4};
+                spec.itemsize = 1;
+                spec.fill = {0};
+                spec.separator = "/";
+                spec.identity = "b17-native-joined-fail";
+                spec.channel_identity = "b17-native-joined-fail";
+                spec.remote_url = srv.url() + "/b17";
+                spec.source_root = spec.remote_url;
+                spec.source_prefix = "c/";
+                spec.shard_chunks = {1, 1, 1, static_cast<std::int64_t>(n_chunks)};
+                spec.shard_index_end = true;
+                spec.shard_index_crc = true;
+                spec.threads = 4;
+                spec.http.connections = 4;
+                spec.http.retries = 0;
+                // Force non-batched path via cancelable read_many (pass cancel flag)!
+                vcr::Array reader(spec, nullptr);
+                std::vector<vcr::Index> starts, sizes;
+                std::vector<std::uint8_t> out(n_chunks, 0);
+                std::vector<std::uint8_t*> ptrs;
+                for (std::size_t i = 0; i < n_chunks; ++i) {
+                    starts.push_back({0, 0, 0, static_cast<std::int64_t>(i * 4)});
+                    sizes.push_back({1, 1, 1, 1});
+                    ptrs.push_back(&out[i]);
+                }
+                std::atomic<bool> cancel{false};
+                bool failed = false;
+                try {
+                    reader.read_many(starts, sizes, ptrs, nullptr, false, &cancel);
+                } catch (const std::exception&) {
+                    failed = true;
+                }
+                require(failed, "HTTP 500 on periodic boundary must propagate error to caller and waiters");
+                require(suffix_calls.load() == 2, "failed periodic boundary must share exactly 1 suffix request across 4 threads");
+
+                // 5b) B17 cancellation: cancel set while workers share a periodic boundary revalidation.
+                std::atomic<bool> cancel_flag{false};
+                std::atomic<int> cancel_suffix_calls{0};
+                srv.before_range = [&](const std::string& p, const std::string& rng) -> int {
+                    if (p == "/b17/c/0/0/0/0" && rng.rfind("bytes=-", 0) == 0) {
+                        const int call = ++cancel_suffix_calls;
+                        if (call == 2) {
+                            cancel_flag.store(true, std::memory_order_release);
+                            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                        }
+                    }
+                    return 0;
+                };
+                vcr::Array cancel_reader(spec, nullptr);
+                bool cancelled = false;
+                try {
+                    cancel_reader.read_many(starts, sizes, ptrs, nullptr, false, &cancel_flag);
+                } catch (const vcr::Cancelled&) {
+                    cancelled = true;
+                }
+                require(cancelled, "cancel set during periodic boundary revalidation must throw Cancelled without hanging");
+                require(cancel_suffix_calls.load() <= 2, "cancelled periodic boundary must not spawn extra suffix requests");
             }
         }
 #endif

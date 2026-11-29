@@ -1982,8 +1982,7 @@ private:
                     from_unprovenanced = false;
                     if (!decoded) {
                         ++stats_.remote_missing;
-                        const auto pub_seq = DiskProvenanceRegistry::instance().next_publish_seq();
-                        queue_write(k,nullptr,64,[this,k,prov,pub_seq] { store_missing(k, prov, pub_seq); }, prov);
+                        queue_write(k,nullptr,64,[this,k,prov] { store_missing(k, prov); }, prov);
                     }
                     else if (!http_) ++stats_.disk_hits;
                 } catch (const ChannelDecodeError& error) {
@@ -2599,6 +2598,7 @@ private:
         bool is_missing = false;
         File file;
         platform::FileStat stat{};
+        MapCache::MappingPtr mapping;
     };
 
     struct PreexistingHit {
@@ -2607,13 +2607,10 @@ private:
             ChannelMode,
             MemoryWhole,
             WriteBehindWhole,
-            MappedRaw,
             DiskLayers,
         };
         Kind kind = Kind::None;
-        std::size_t layer = 0;
         ChunkPtr whole;
-        MapCache::MappingPtr mapping;
         std::vector<PreexistingLayerHit> disk;
 
         bool has_any() const noexcept { return kind != Kind::None; }
@@ -2697,7 +2694,7 @@ private:
             auto entry = cache_->get_entry(ck);
             if (entry.found) {
                 if (entry.seq <= session.mem_start_seq)
-                    return PreexistingHit{PreexistingHit::Kind::MemoryWhole, 0, std::move(entry.chunk)};
+                    return PreexistingHit{PreexistingHit::Kind::MemoryWhole, std::move(entry.chunk)};
                 // Entry was published into MemoryCache after session start; still check if an older
                 // pre-existing disk copy existed below unless it was a fresh remote publication.
             }
@@ -2706,20 +2703,29 @@ private:
             auto pending = writes_->pending_entry(k);
             if (pending.found) {
                 if (pending.generation <= session.wb_start_gen)
-                    return PreexistingHit{PreexistingHit::Kind::WriteBehindWhole, 0, std::move(pending.chunk)};
+                    return PreexistingHit{PreexistingHit::Kind::WriteBehindWhole, std::move(pending.chunk)};
                 return {};
             }
         }
-        if ((!cache_ || stream) && spec_.read_mode == "mmap") {
-            for (std::size_t li = 0; li < spec_.layers.size() && codecs_[li] == Codec::Raw; ++li) {
-                if (auto m = maps_.peek_preexisting(spec_.layers[li].root + "/" + k, session.map_start_seq))
-                    return PreexistingHit{PreexistingHit::Kind::MappedRaw, li, {}, std::move(m)};
-            }
-        }
+        const bool try_mmap = (!cache_ || stream) && spec_.read_mode == "mmap";
         PreexistingHit out;
         for (std::size_t li = 0; li < spec_.layers.size(); ++li) {
             const auto& l = spec_.layers[li];
             const std::string path = l.root + "/" + k;
+            // Reused mmaps are checked strictly within layer precedence order so a
+            // lower-priority cached mapping can never bypass a higher-priority chunk
+            // file or missing marker.
+            if (try_mmap && codecs_[li] == Codec::Raw) {
+                if (auto m = maps_.peek_preexisting(path, session.map_start_seq)) {
+                    out.kind = PreexistingHit::Kind::DiskLayers;
+                    const bool valid_size = (m->size == chunk_bytes_);
+                    const auto mst = m->stat;
+                    out.disk.push_back(PreexistingLayerHit{li, false, File{}, mst, std::move(m)});
+                    if (valid_size || l.kind == "array")
+                        break;
+                    continue;
+                }
+            }
             File f = File::open_read(path);
             if (f) {
                 platform::FileStat st;
@@ -2731,7 +2737,7 @@ private:
                                                    session.disk_start_seq, session.start_realtime_ns))
                         return {};
                     out.kind = PreexistingHit::Kind::DiskLayers;
-                    out.disk.push_back(PreexistingLayerHit{li, false, keep_fds ? std::move(f) : File{}, st});
+                    out.disk.push_back(PreexistingLayerHit{li, false, keep_fds ? std::move(f) : File{}, st, {}});
                     if (l.kind == "array")
                         break;
                     continue;
@@ -2739,7 +2745,7 @@ private:
             }
             if (l.kind == "array") {
                 out.kind = PreexistingHit::Kind::DiskLayers;
-                out.disk.push_back(PreexistingLayerHit{li, true, File{}, {}});
+                out.disk.push_back(PreexistingLayerHit{li, true, File{}, {}, {}});
                 break;
             }
             const auto mp = marker_path(l, k);
@@ -2754,7 +2760,7 @@ private:
                                                        session.disk_start_seq, session.start_realtime_ns))
                             return {};
                         out.kind = PreexistingHit::Kind::DiskLayers;
-                        out.disk.push_back(PreexistingLayerHit{li, true, File{}, mst});
+                        out.disk.push_back(PreexistingLayerHit{li, true, keep_fds ? std::move(mf) : File{}, mst, {}});
                         break;
                     }
                 }
@@ -2795,30 +2801,30 @@ private:
             ++stats_.pending_hits;
             apply(hit.whole, w, out_strides, op, output);
             return true;
-        case PreexistingHit::Kind::MappedRaw: {
-            const std::string path = spec_.layers[hit.layer].root + "/" + key(w.idx);
-            try {
-                if (apply_raw_mapping(hit.mapping, false, path, w, out_strides, op, output) == Found::Copied) {
-                    ++stats_.disk_hits;
-                    return true;
-                }
-            } catch (const std::runtime_error& error) {
-                corrupt(path, error);
-                if (spec_.layers[hit.layer].kind == "array") {
-                    fill_pieces(w, out_strides, op, output);
-                    return true;
-                }
-            }
-            return false;
-        }
         case PreexistingHit::Kind::DiskLayers: {
             const std::string k = key(w.idx);
             const std::string ck = spec_.identity + "|" + k;
             const std::string sp = shard_path_for(w.idx);
             for (auto& d : hit.disk) {
                 const LayerSpec& l = spec_.layers[d.layer];
+                if (d.mapping) {
+                    const std::string path = l.root + "/" + k;
+                    try {
+                        if (apply_raw_mapping(d.mapping, false, path, w, out_strides, op, output) == Found::Copied) {
+                            ++stats_.disk_hits;
+                            return true;
+                        }
+                    } catch (const std::runtime_error& error) {
+                        corrupt(path, error);
+                        if (l.kind == "array") {
+                            fill_pieces(w, out_strides, op, output);
+                            return true;
+                        }
+                    }
+                    continue;
+                }
                 if (d.is_missing) {
-                    if (l.kind != "array") {
+                    if (l.kind != "array" && !d.file) {
                         const auto mp = marker_path(l, k);
                         File mf = File::open_read(mp);
                         if (!mf) continue;
@@ -3412,8 +3418,7 @@ private:
     {
         if (!found) {
             ++stats_.remote_missing;
-            const auto pub_seq = DiskProvenanceRegistry::instance().next_publish_seq();
-            queue_write(k, nullptr, 64, [this, k, prov, pub_seq] { store_missing(k, prov, pub_seq); }, prov);
+            queue_write(k, nullptr, 64, [this, k, prov] { store_missing(k, prov); }, prov);
             return nullptr;
         }
         ChunkPtr chunk;
@@ -3436,8 +3441,7 @@ private:
         }
         // The read returns now; the cache file is written (and encoded) in the background.
         const std::size_t bytes = chunk->size() + (payload == chunk ? 0 : payload->size());
-        const auto pub_seq = DiskProvenanceRegistry::instance().next_publish_seq();
-        queue_write(k, chunk, bytes, [this, k, chunk, payload, prov, pub_seq] { store(k, *chunk, *payload, prov, pub_seq); }, prov);
+        queue_write(k, chunk, bytes, [this, k, chunk, payload, prov] { store(k, *chunk, *payload, prov); }, prov);
         return chunk;
     }
 
@@ -3446,34 +3450,46 @@ private:
         auto chunk = std::make_shared<Chunk>(chunk_bytes_);
         ++stats_.computed;
         if (!spec_.compute(idx, chunk->data())) {
-            const auto pub_seq = DiskProvenanceRegistry::instance().next_publish_seq();
-            queue_write(k, nullptr, 64, [this, k, pub_seq] { store_missing(k, {}, pub_seq); });
+            queue_write(k, nullptr, 64, [this, k] { store_missing(k, {}); });
             return nullptr;
         }
         ChunkPtr out = std::move(chunk);
-        const auto pub_seq = DiskProvenanceRegistry::instance().next_publish_seq();
-        queue_write(k, out, out->size(), [this, k, out, pub_seq] { store(k, *out, *out, {}, pub_seq); });
+        queue_write(k, out, out->size(), [this, k, out] { store(k, *out, *out, {}); });
         return out;
     }
 
     // Writes a fetched chunk to the write layer in that layer's format. A cache another
     // tool compressed some other way only gets read: raw bytes would corrupt it.
     void store(const std::string& k, const Chunk& decoded, const Chunk& payload,
-               const ProvenancePtr& prov = {}, std::uint64_t pub_seq = 0)
+               const ProvenancePtr& prov = {})
     {
         if (write_disabled_.load())
             return;
         const LayerSpec& l = spec_.layers[spec_.write_layer];
+        const auto free_space_ok = [this](std::size_t bytes) -> bool {
+            return !spec_.disk_cache || spec_.disk_cache->check_free_space(bytes);
+        };
         const auto record_bytes = [&](const std::uint8_t* data, std::size_t size) {
-            DiskProvenanceRegistry::ScopedDiskPublish pub_guard(l.root, k, false, pub_seq);
+            const std::string target = l.root + "/" + k;
+            DiskProvenanceRegistry::InflightRenameGuard rename_guard;
+            std::function<void(const platform::FileStat&)> before_ren = [&](const platform::FileStat& pre) {
+                rename_guard.arm(pre);
+            };
             std::function<void(const platform::FileStat&)> after_pub;
             if (prov && prov->valid) {
                 const auto digest = hash_bytes_128(data, size);
                 after_pub = [&, digest](const platform::FileStat& st) {
-                    record_disk_provenance(l.root, st, prov->shard_path, k, false, prov, true, digest, pub_seq);
+                    maps_.erase(target);
+                    record_disk_provenance(l.root, st, prov->shard_path, k, false, prov, true, digest,
+                                           free_space_ok, &rename_guard);
+                };
+            } else {
+                after_pub = [&](const platform::FileStat&) {
+                    maps_.erase(target);
+                    rename_guard.disarm();
                 };
             }
-            store_bytes(l.root + "/" + k, data, size, after_pub);
+            store_bytes(target, data, size, after_pub, before_ren);
         };
         try {
             if (l.kind == "vc3d-mirror") {
@@ -3492,15 +3508,16 @@ private:
     }
 
     void store_bytes(const std::string& path, const std::uint8_t* data, std::size_t size,
-                     const std::function<void(const platform::FileStat&)>& after_publish = {})
+                     const std::function<void(const platform::FileStat&)>& after_publish = {},
+                     const std::function<void(const platform::FileStat&)>& before_rename = {})
     {
         if (spec_.disk_cache)
-            spec_.disk_cache->write(path, data, size, false, after_publish);
+            spec_.disk_cache->write(path, data, size, false, after_publish, before_rename);
         else
-            atomic_write(path, data, size, after_publish);
+            atomic_write(path, data, size, after_publish, before_rename);
     }
 
-    void store_missing(const std::string& k, const ProvenancePtr& prov = {}, std::uint64_t pub_seq = 0)
+    void store_missing(const std::string& k, const ProvenancePtr& prov = {})
     {
         if (write_disabled_.load())
             return;
@@ -3508,15 +3525,28 @@ private:
         const std::string path = marker_path(l, k);
         if (path.empty())
             return;
-        DiskProvenanceRegistry::ScopedDiskPublish pub_guard(l.root, k, true, pub_seq);
+        if (spec_.disk_cache && !spec_.disk_cache->check_free_space(0))
+            return;
+        const auto free_space_ok = [this](std::size_t bytes) -> bool {
+            return !spec_.disk_cache || spec_.disk_cache->check_free_space(bytes);
+        };
+        DiskProvenanceRegistry::InflightRenameGuard rename_guard;
+        std::function<void(const platform::FileStat&)> before_ren = [&](const platform::FileStat& pre) {
+            rename_guard.arm(pre);
+        };
         std::function<void(const platform::FileStat&)> after_pub;
         if (prov && prov->valid) {
             after_pub = [&](const platform::FileStat& st) {
-                record_disk_provenance(l.root, st, prov->shard_path, k, true, prov, false, {0, 0}, pub_seq);
+                record_disk_provenance(l.root, st, prov->shard_path, k, true, prov, false, {0, 0},
+                                       free_space_ok, &rename_guard);
+            };
+        } else {
+            after_pub = [&](const platform::FileStat&) {
+                rename_guard.disarm();
             };
         }
         try {
-            atomic_write(path, nullptr, 0, after_pub);
+            atomic_write(path, nullptr, 0, after_pub, before_ren);
         } catch (const std::exception& e) {
             write_failed(e.what());
         }

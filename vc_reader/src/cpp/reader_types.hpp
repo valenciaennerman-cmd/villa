@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace vcr {
@@ -54,6 +55,22 @@ inline std::string parentLocation(const std::string& location)
     if (slash == std::string::npos || slash < authority)
         return path + suffix;
     return path.substr(0, slash) + suffix;
+}
+
+// Strips query strings, fragments, and embedded URL userinfo before formatting a location
+// into error messages or diagnostics, without affecting request routing or identity hashes.
+inline std::string redactLocation(std::string_view location)
+{
+    const auto scheme = location.find("://");
+    if (scheme == std::string_view::npos)
+        return std::string(location);
+    std::string out(location.substr(0, location.find_first_of("?#")));
+    const auto host_start = scheme + 3;
+    const auto slash = out.find('/', host_start);
+    const auto at = out.find('@', host_start);
+    if (at != std::string::npos && (slash == std::string::npos || at < slash))
+        out.erase(host_start, at - host_start + 1);
+    return out;
 }
 
 struct Auth {

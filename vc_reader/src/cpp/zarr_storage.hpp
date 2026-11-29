@@ -89,6 +89,16 @@ class ZarrStorage {
     struct ContentRange { std::uint64_t first, last, total; };
     struct RetryShardRange : HttpRangeChanged { using HttpRangeChanged::HttpRangeChanged; };
     enum class RefreshAction { Abort, ForceRefresh, ReacquireUpdated };
+    enum class RefreshMode { Normal, Revalidate, ForceFresh };
+
+    struct RevalFlight {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+        IndexLookup result;
+        std::exception_ptr error;
+        std::uint64_t new_reval_gen = 0;
+    };
 
     static constexpr int max_shard_refreshes = 1;
 public:
@@ -121,6 +131,8 @@ public:
         bool refreshing = false;     // true while one worker executes the bounded pre-commit refresh
         int refreshes = 0;           // bounded per-shard across the entire ReadSession (<= 1, only while !committed)
         std::size_t unvalidated_uses = 0; // bounded chunk uses since last fresh index fetch on weak/absent ETag
+        std::uint64_t reval_gen = 0; // increments on each fresh index establishment or revalidation
+        std::shared_ptr<RevalFlight> active_reval; // shared in-flight boundary revalidation for this session/shard
     };
 
     // Per-Array::run revision-consistency scope spanning all batch windows,
@@ -164,12 +176,13 @@ public:
                 pin.retained = false;
                 pin.committed = true;
                 pin.unvalidated_uses = 0;
+                ++pin.reval_gen;
                 return;
             }
             if (!foreign_revisions_compatible(pin.exists, pin.etag, pin.modified, pin.total, pin.index_hash,
                                               exists, etag, modified, total, index_hash)) {
                 if (pin.committed || !pin.retained || pin.refreshes >= max_shard_refreshes)
-                    throw HttpRangeChanged("shard changed during read: " + path);
+                    throw HttpRangeChanged("shard changed during read: " + redactLocation(path));
                 // Pre-commit foreign claim supersedes an uncommitted retained pin.
                 ++pin.refreshes;
                 pin.superseded_index_id = pin.index_id;
@@ -183,6 +196,7 @@ public:
                 pin.retained = false;
                 pin.committed = true;
                 pin.unvalidated_uses = 0;
+                ++pin.reval_gen;
                 return;
             }
             if (pin.modified.empty() && !modified.empty())
@@ -407,6 +421,7 @@ private:
         pin.index_hash = index ? index->hash : 0;
         pin.retained = retained;
         pin.unvalidated_uses = uses;
+        ++pin.reval_gen;
         if (committed)
             pin.committed = true;
     }
@@ -554,7 +569,7 @@ private:
         }
         if (!revisions_compatible(pin, index)) {
             if (pin.committed || !pin.retained || pin.refreshes >= max_shard_refreshes)
-                throw HttpRangeChanged("shard changed during read: " + path);
+                throw HttpRangeChanged("shard changed during read: " + redactLocation(path));
             ++pin.refreshes;
             pin.superseded_index_id = pin.index_id;
             bind_pin(pin, index, false, true);
@@ -573,7 +588,8 @@ private:
 
     IndexLookup reconcile_revalidation(const std::string& path, const ShardPin& pin_copy,
                                        std::uint64_t prior_index_id, const IndexLookup& reval,
-                                       std::size_t pos_count, ReadSession* session) const
+                                       std::size_t pos_count, ReadSession* session,
+                                       std::uint64_t* out_reval_gen = nullptr) const
     {
         if (revisions_compatible(pin_copy, reval.index)) {
             std::lock_guard lock(session->mutex);
@@ -588,8 +604,14 @@ private:
                     if (pin.index_hash == 0)
                         pin.index_hash = reval.index->hash;
                     pin.retained = false;
+                    if (!same_obj)
+                        ++pin.reval_gen;
                     pin.unvalidated_uses = same_obj ? (pin.unvalidated_uses + pos_count) : pos_count;
+                } else {
+                    ++pin.reval_gen;
                 }
+                if (out_reval_gen)
+                    *out_reval_gen = pin.reval_gen;
             }
             return IndexLookup{reval.index, false};
         }
@@ -602,6 +624,7 @@ private:
             auto& pin = session->shards[path];
             if (pin.initialized && revisions_compatible(pin, reval.index)) {
                 auto live = pin.index.lock();
+                const bool same_obj = reval.index && pin.index_id == reval.index->id;
                 if (!live && reval.index) {
                     pin.index = reval.index;
                     pin.index_id = reval.index->id;
@@ -611,8 +634,13 @@ private:
                     pin.modified = reval.index->modified;
                 if (pin.index_hash == 0 && reval.index)
                     pin.index_hash = reval.index->hash;
-                if (reval.index)
+                if (reval.index) {
+                    if (!same_obj)
+                        ++pin.reval_gen;
                     pin.unvalidated_uses = pos_count;
+                }
+                if (out_reval_gen)
+                    *out_reval_gen = pin.reval_gen;
                 return IndexLookup{live ? std::move(live) : reval.index, false};
             }
             if (!pin.committed &&
@@ -624,151 +652,272 @@ private:
                     pin.superseded_index_id = pin.index_id;
                 }
                 bind_pin(pin, reval.index, false, false, pos_count);
+                if (out_reval_gen)
+                    *out_reval_gen = pin.reval_gen;
                 return IndexLookup{reval.index, false};
             }
         }
-        throw HttpRangeChanged("shard changed during read: " + path);
+        throw HttpRangeChanged("shard changed during read: " + redactLocation(path));
     }
 
     IndexLookup acquire_session_index(const std::string& path, std::span<const Position> positions,
                                       bool force_refresh, ReadSession* session)
     {
         if (!session)
-            return shard_index(path, positions, force_refresh);
+            return shard_index(path, positions, force_refresh ? RefreshMode::ForceFresh : RefreshMode::Normal);
 
         const std::size_t pos_count = std::max<std::size_t>(1, positions.size());
-        ShardPin pin_copy;
-        std::shared_ptr<const IndexData> pinned_index;
         std::vector<std::size_t> extra_positions;
-        {
-            std::unique_lock lock(session->mutex);
-            if (!force_refresh) {
-                session->refresh_cv.wait(lock, [&] {
-                    const auto it = session->shards.find(path);
-                    return it == session->shards.end() || !it->second.refreshing;
-                });
-            }
-            if (const auto it = session->shards.find(path); it != session->shards.end()) {
-                pin_copy = it->second;
-                pinned_index = it->second.index.lock();
-            }
-            if (!pin_copy.initialized) {
-                if (const auto pit = session->planned_positions.find(path); pit != session->planned_positions.end())
-                    extra_positions = pit->second;
-            }
-        }
 
-        if (!force_refresh && pin_copy.initialized) {
-            // Case 1: Pinned to a confirmed 404 shard.
-            if (!pin_copy.exists) {
-                const auto reval = shard_index(path, positions, /*force_refresh=*/true);
-                if (reval.index)
-                    throw HttpRangeChanged("shard changed during read: " + path);
-                return IndexLookup{nullptr, false};
-            }
-            // Case 2: Pinned to an IndexData still resident in the 8 MiB LRU / active visit.
-            if (pinned_index) {
-                bool has_missing = false;
-                bool has_invalid = false;
-                for (const auto& p : positions) {
-                    const auto state = layout_.probe_entry(pinned_index->bytes, p.inner, pinned_index->total).state;
-                    if (state == ShardLayout::EntryState::Missing) has_missing = true;
-                    else if (state == ShardLayout::EntryState::Invalid) has_invalid = true;
+        if (!force_refresh) {
+            for (;;) {
+                ShardPin pin_copy;
+                std::shared_ptr<const IndexData> pinned_index;
+                {
+                    std::unique_lock lock(session->mutex);
+                    session->refresh_cv.wait(lock, [&] {
+                        const auto it = session->shards.find(path);
+                        return it == session->shards.end() || !it->second.refreshing;
+                    });
+                    if (const auto it = session->shards.find(path); it != session->shards.end()) {
+                        pin_copy = it->second;
+                        pin_copy.active_reval.reset();
+                        pinned_index = it->second.index.lock();
+                    }
+                    if (!pin_copy.initialized) {
+                        if (const auto pit = session->planned_positions.find(path);
+                            pit != session->planned_positions.end())
+                            extra_positions = pit->second;
+                    }
                 }
-                if (has_invalid && !pin_copy.committed && pin_copy.retained &&
-                    pin_copy.refreshes < max_shard_refreshes) {
+                if (!pin_copy.initialized)
+                    break;
+
+                // Coordinate boundary/periodic revalidations per `(session, shard)` so workers
+                // arriving at the same boundary share a single in-flight suffix GET rather than
+                // issuing redundant requests that thrash `visit_epoch_` / `active_fresh_`.
+                const auto run_or_join_reval = [&](bool need_fresh_404, bool for_periodic_boundary,
+                                                   std::uint64_t min_epoch,
+                                                   std::uint64_t prior_id) -> std::optional<IndexLookup> {
+                    std::shared_ptr<RevalFlight> my_reval;
+                    std::shared_ptr<RevalFlight> join_reval;
                     {
-                        std::lock_guard lock(index_mutex_);
-                        if (const auto* cached = indexes_.peek(path); cached && cached->get() == pinned_index.get())
-                            indexes_.erase(path);
+                        std::lock_guard lock(session->mutex);
+                        auto& pin = session->shards[path];
+                        if (!pin.initialized || pin.refreshing || pin.reval_gen != pin_copy.reval_gen)
+                            return std::nullopt;
+                        if (for_periodic_boundary && pin.index_id == prior_id &&
+                            !pin.active_reval && pin.unvalidated_uses < max_batch_chunks) {
+                            if (auto live = pin.index.lock()) {
+                                pin.unvalidated_uses += pos_count;
+                                return IndexLookup{std::move(live), false};
+                            }
+                        }
+                        if (pin.active_reval) {
+                            join_reval = pin.active_reval;
+                        } else {
+                            my_reval = std::make_shared<RevalFlight>();
+                            pin.active_reval = my_reval;
+                        }
                     }
-                    auto ticket = consume_session_refresh(path, pinned_index, session);
-                    if (ticket.action == RefreshAction::ForceRefresh) {
-                        auto refreshed = acquire_session_index(path, positions, /*force_refresh=*/true, session);
-                        ticket.release();
-                        return refreshed;
+
+                    if (join_reval) {
+                        std::unique_lock wlock(join_reval->mutex);
+                        join_reval->cv.wait(wlock, [&] { return join_reval->done; });
+                        if (join_reval->error)
+                            std::rethrow_exception(join_reval->error);
+                        if (!need_fresh_404 && join_reval->result.index) {
+                            bool admitted = false;
+                            {
+                                std::lock_guard lock(session->mutex);
+                                if (auto it = session->shards.find(path);
+                                    it != session->shards.end() && it->second.initialized &&
+                                    it->second.reval_gen == join_reval->new_reval_gen &&
+                                    it->second.index_id == join_reval->result.index->id) {
+                                    if (is_strong_etag(it->second.etag) ||
+                                        it->second.unvalidated_uses < max_batch_chunks) {
+                                        if (!is_strong_etag(it->second.etag))
+                                            it->second.unvalidated_uses += pos_count;
+                                        admitted = true;
+                                    }
+                                }
+                            }
+                            if (!admitted)
+                                return std::nullopt;
+                            touch_cached_index(path, join_reval->result.index);
+                        }
+                        return join_reval->result;
                     }
-                    if (ticket.action == RefreshAction::ReacquireUpdated)
-                        return acquire_session_index(path, positions, /*force_refresh=*/false, session);
+
+                    IndexLookup reconciled;
+                    std::exception_ptr err;
+                    std::uint64_t completed_gen = 0;
+                    try {
+                        const auto reval = shard_index(path, positions, RefreshMode::Revalidate, {}, min_epoch);
+                        if (need_fresh_404) {
+                            if (reval.index)
+                                throw HttpRangeChanged("shard changed during read: " + redactLocation(path));
+                            reconciled = IndexLookup{nullptr, false};
+                        } else {
+                            reconciled = reconcile_revalidation(
+                                path, pin_copy, prior_id, reval, pos_count, session, &completed_gen);
+                        }
+                    } catch (...) {
+                        err = std::current_exception();
+                    }
+
+                    {
+                        std::lock_guard lock(session->mutex);
+                        if (auto it = session->shards.find(path);
+                            it != session->shards.end() && it->second.active_reval == my_reval) {
+                            it->second.active_reval.reset();
+                            if (!err && need_fresh_404)
+                                completed_gen = ++it->second.reval_gen;
+                        }
+                    }
+                    {
+                        std::lock_guard rlock(my_reval->mutex);
+                        my_reval->result = reconciled;
+                        my_reval->error = err;
+                        my_reval->new_reval_gen = completed_gen;
+                        my_reval->done = true;
+                    }
+                    my_reval->cv.notify_all();
+                    if (err)
+                        std::rethrow_exception(err);
+                    return reconciled;
+                };
+
+                // Case 1: Pinned to a confirmed 404 shard.
+                if (!pin_copy.exists) {
+                    if (auto res = run_or_join_reval(/*need_fresh_404=*/true, /*for_periodic_boundary=*/false, 0, 0))
+                        return std::move(*res);
+                    continue;
                 }
-                if (!has_missing && is_strong_etag(pin_copy.etag)) {
-                    // Strong ETag + present (or committed invalid) entries: reuse pinned index directly;
-                    // server enforces exact revision via If-Match.
-                    touch_cached_index(path, pinned_index);
-                    const bool retained = !pin_copy.committed && pin_copy.retained;
-                    return IndexLookup{std::move(pinned_index), retained};
-                }
-                if (is_active_fresh(path, pinned_index)) {
-                    if (is_strong_etag(pin_copy.etag)) {
+
+                // Case 2: Pinned to an IndexData still resident in the 8 MiB LRU / active visit.
+                if (pinned_index) {
+                    bool has_missing = false;
+                    bool has_invalid = false;
+                    for (const auto& p : positions) {
+                        const auto state = layout_.probe_entry(pinned_index->bytes, p.inner, pinned_index->total).state;
+                        if (state == ShardLayout::EntryState::Missing) has_missing = true;
+                        else if (state == ShardLayout::EntryState::Invalid) has_invalid = true;
+                    }
+                    if (has_invalid && !pin_copy.committed && pin_copy.retained &&
+                        pin_copy.refreshes < max_shard_refreshes) {
+                        {
+                            std::lock_guard lock(index_mutex_);
+                            if (const auto* cached = indexes_.peek(path); cached && cached->get() == pinned_index.get())
+                                indexes_.erase(path);
+                        }
+                        auto ticket = consume_session_refresh(path, pinned_index, session);
+                        if (ticket.action == RefreshAction::ForceRefresh) {
+                            auto refreshed = acquire_session_index(path, positions, /*force_refresh=*/true, session);
+                            ticket.release();
+                            return refreshed;
+                        }
+                        if (ticket.action == RefreshAction::ReacquireUpdated)
+                            return acquire_session_index(path, positions, /*force_refresh=*/false, session);
+                    }
+                    if (!has_missing && is_strong_etag(pin_copy.etag)) {
+                        // Strong ETag + present (or committed invalid) entries: reuse pinned index directly;
+                        // server enforces exact revision via If-Match.
+                        touch_cached_index(path, pinned_index);
+                        const bool retained = !pin_copy.committed && pin_copy.retained;
+                        return IndexLookup{std::move(pinned_index), retained};
+                    }
+                    const bool active_fresh = is_active_fresh(path, pinned_index);
+                    if (active_fresh && is_strong_etag(pin_copy.etag)) {
                         touch_cached_index(path, pinned_index);
                         return IndexLookup{std::move(pinned_index), false};
                     }
-                    // Weak or absent ETag during an uninterrupted fresh shard visit:
-                    // reuse the pinned index up to max_batch_chunks chunk uses per index fetch
-                    // so non-batched single-shard reads avoid redundant per-chunk index traffic,
-                    // while every payload GET still checks ETag, Last-Modified, Content-Range total,
-                    // and 404, and shard switches or 16-chunk boundaries revalidate the index.
-                    if (!has_invalid) {
+                    if (active_fresh && !has_invalid) {
+                        // Weak or absent ETag during an uninterrupted fresh shard visit:
+                        // reuse the pinned index up to max_batch_chunks chunk uses per index fetch
+                        // so non-batched single-shard reads avoid redundant per-chunk index traffic,
+                        // while every payload GET still checks ETag, Last-Modified, Content-Range total,
+                        // and 404, and shard switches or 16-chunk boundaries revalidate the index.
                         bool reuse = false;
+                        bool gen_changed = false;
                         {
                             std::lock_guard lock(session->mutex);
-                            if (auto it = session->shards.find(path);
-                                it != session->shards.end() && it->second.initialized &&
-                                it->second.index_id == pinned_index->id &&
-                                it->second.unvalidated_uses < max_batch_chunks) {
-                                it->second.unvalidated_uses += pos_count;
-                                reuse = true;
+                            if (auto it = session->shards.find(path); it != session->shards.end()) {
+                                if (!it->second.initialized || it->second.refreshing ||
+                                    it->second.reval_gen != pin_copy.reval_gen) {
+                                    gen_changed = true;
+                                } else if (it->second.index_id == pinned_index->id &&
+                                           !it->second.active_reval &&
+                                           it->second.unvalidated_uses < max_batch_chunks) {
+                                    it->second.unvalidated_uses += pos_count;
+                                    reuse = true;
+                                }
                             }
                         }
+                        if (gen_changed)
+                            continue;
                         if (reuse) {
                             touch_cached_index(path, pinned_index);
                             return IndexLookup{std::move(pinned_index), false};
                         }
                     }
+                    // Either missing entry on a retained/switched shard or weak/absent ETag boundary:
+                    // share a single in-flight fresh suffix GET and enforce revision compatibility against pin.
+                    if (auto res = run_or_join_reval(/*need_fresh_404=*/false,
+                                                     /*for_periodic_boundary=*/active_fresh && !has_invalid,
+                                                     pinned_index->epoch, pinned_index->id)) {
+                        if (res->index)
+                            touch_cached_index(path, res->index);
+                        return std::move(*res);
+                    }
+                    continue;
                 }
-                // Either missing entry on a retained/switched shard or weak/absent ETag boundary:
-                // revalidate via fresh suffix GET and enforce revision compatibility against pin.
-                const auto reval = shard_index(path, positions, /*force_refresh=*/true);
-                return reconcile_revalidation(path, pin_copy, pinned_index->id, reval, pos_count, session);
-            }
-            // Case 3: Lightweight provenance-only pin (foreign SingleFlight/cache provenance
-            // OR full IndexData was evicted from the 8 MiB LRU).
-            auto lookup = shard_index(path, positions, /*force_refresh=*/false);
-            if (!revisions_compatible(pin_copy, lookup.index)) {
-                if (lookup.retained) {
-                    // Local retained cache may predate the pin's revision: check live server once.
-                    lookup = shard_index(path, positions, /*force_refresh=*/true);
-                }
-                if (!revisions_compatible(pin_copy, lookup.index))
+
+                // Case 3: Lightweight provenance-only pin (foreign SingleFlight/cache provenance
+                // OR full IndexData was evicted from the 8 MiB LRU).
+                auto lookup = shard_index(path, positions, RefreshMode::Normal);
+                if (!revisions_compatible(pin_copy, lookup.index)) {
+                    if (lookup.retained) {
+                        // Local retained cache may predate the pin's revision: share one live check.
+                        if (auto res = run_or_join_reval(/*need_fresh_404=*/false, /*for_periodic_boundary=*/false,
+                                                         lookup.index ? lookup.index->epoch : 0, pin_copy.index_id))
+                            return std::move(*res);
+                        continue;
+                    }
                     return reconcile_revalidation(path, pin_copy, pin_copy.index_id, lookup, pos_count, session);
-            }
-            {
-                std::lock_guard lock(session->mutex);
-                auto& pin = session->shards[path];
-                if (pin.initialized && revisions_compatible(pin, lookup.index)) {
-                    if (lookup.index) {
-                        const bool same_obj = pin.index_id == lookup.index->id;
-                        pin.index = lookup.index;
-                        pin.index_id = lookup.index->id;
-                        if (pin.modified.empty() && !lookup.index->modified.empty())
-                            pin.modified = lookup.index->modified;
-                        if (pin.index_hash == 0)
-                            pin.index_hash = lookup.index->hash;
-                        if (!lookup.retained) {
-                            pin.retained = false;
-                            pin.unvalidated_uses = same_obj ? (pin.unvalidated_uses + pos_count) : pos_count;
-                        } else if (!is_strong_etag(pin.etag)) {
-                            pin.unvalidated_uses += pos_count;
+                }
+                {
+                    std::lock_guard lock(session->mutex);
+                    auto& pin = session->shards[path];
+                    if (pin.initialized && revisions_compatible(pin, lookup.index)) {
+                        if (lookup.index) {
+                            const bool same_obj = pin.index_id == lookup.index->id;
+                            pin.index = lookup.index;
+                            pin.index_id = lookup.index->id;
+                            if (pin.modified.empty() && !lookup.index->modified.empty())
+                                pin.modified = lookup.index->modified;
+                            if (pin.index_hash == 0)
+                                pin.index_hash = lookup.index->hash;
+                            if (!lookup.retained) {
+                                pin.retained = false;
+                                if (!same_obj)
+                                    ++pin.reval_gen;
+                                pin.unvalidated_uses = same_obj ? (pin.unvalidated_uses + pos_count) : pos_count;
+                            } else if (!is_strong_etag(pin.etag)) {
+                                pin.unvalidated_uses += pos_count;
+                            }
                         }
                     }
                 }
+                const bool retained = !pin_copy.committed && pin_copy.retained && lookup.retained;
+                return IndexLookup{std::move(lookup.index), retained};
             }
-            const bool retained = !pin_copy.committed && pin_copy.retained && lookup.retained;
-            return IndexLookup{std::move(lookup.index), retained};
         }
 
         // First lookup for `path` in this ReadSession (or explicit pre-commit refresh).
-        auto lookup = shard_index(path, positions, force_refresh, extra_positions);
+        auto lookup = shard_index(path, positions,
+                                  force_refresh ? RefreshMode::ForceFresh : RefreshMode::Normal,
+                                  extra_positions);
         bool reconcile_foreign = false;
         ShardPin foreign_pin;
         {
@@ -798,7 +947,7 @@ private:
                     reconcile_foreign = true;
                 } else {
                     if (pin.committed || !pin.retained || pin.refreshes >= max_shard_refreshes)
-                        throw HttpRangeChanged("shard changed during read: " + path);
+                        throw HttpRangeChanged("shard changed during read: " + redactLocation(path));
                     ++pin.refreshes;
                     pin.superseded_index_id = pin.index_id;
                     bind_pin(pin, lookup.index, lookup.retained, false, pos_count);
@@ -815,6 +964,8 @@ private:
                     pin.index_hash = lookup.index->hash;
                 if (!lookup.retained) {
                     pin.retained = false;
+                    if (!same_obj)
+                        ++pin.reval_gen;
                     pin.unvalidated_uses = same_obj ? (pin.unvalidated_uses + pos_count) : pos_count;
                 } else if (!is_strong_etag(pin.etag)) {
                     pin.unvalidated_uses += pos_count;
@@ -822,9 +973,10 @@ private:
             }
         }
         if (reconcile_foreign) {
-            lookup = shard_index(path, positions, /*force_refresh=*/true);
+            lookup = shard_index(path, positions, RefreshMode::Revalidate, {},
+                                 lookup.index ? lookup.index->epoch : 0);
             if (!revisions_compatible(foreign_pin, lookup.index))
-                throw HttpRangeChanged("shard changed during read: " + path);
+                throw HttpRangeChanged("shard changed during read: " + redactLocation(path));
             std::lock_guard lock(session->mutex);
             auto& pin = session->shards[path];
             if (pin.initialized && revisions_compatible(pin, lookup.index)) {
@@ -836,6 +988,7 @@ private:
                     pin.modified = lookup.index->modified;
                 if (pin.index_hash == 0 && lookup.index)
                     pin.index_hash = lookup.index->hash;
+                ++pin.reval_gen;
                 pin.unvalidated_uses = pos_count;
             }
             return IndexLookup{std::move(lookup.index), false};
@@ -1294,20 +1447,21 @@ private:
     }
 
     IndexLookup shard_index(const std::string& path, std::span<const Position> positions = {},
-                            bool force_refresh = false,
-                            std::span<const std::size_t> extra_positions = {})
+                            RefreshMode mode = RefreshMode::Normal,
+                            std::span<const std::size_t> extra_positions = {},
+                            std::uint64_t min_flight_epoch = 0)
     {
         std::shared_ptr<InFlightIndex> my_flight;
         std::shared_ptr<InFlightIndex> join_flight;
         {
             std::lock_guard lock(index_mutex_);
-            if (!force_refresh && active_fresh_.epoch != 0 && active_fresh_.path == path) {
+            if (mode == RefreshMode::Normal && active_fresh_.epoch != 0 && active_fresh_.path == path) {
                 const auto current = active_fresh_.index.lock();
                 if (auto* cached = indexes_.get(path); current && cached && cached->get() == current.get())
                     return IndexLookup{current, false};
                 active_fresh_ = {};
             }
-            if (!force_refresh) {
+            if (mode == RefreshMode::Normal) {
                 if (const auto* cached = indexes_.peek(path)) {
                     const auto& index = **cached;
                     // Reusing a retained index across shard visits requires a strong
@@ -1347,13 +1501,14 @@ private:
                         return IndexLookup{std::move(retained), true};
                     }
                 }
-                if (active_fresh_.epoch == 0 && pending_fetch_path_ == path) {
-                    if (auto it = active_fetches_.find(path); it != active_fetches_.end()) {
-                        for (const auto& flight : it->second) {
-                            if (!flight->evicted && flight->epoch == visit_epoch_) {
-                                join_flight = flight;
-                                break;
-                            }
+            }
+            if (mode != RefreshMode::ForceFresh && active_fresh_.epoch == 0 && pending_fetch_path_ == path) {
+                if (auto it = active_fetches_.find(path); it != active_fetches_.end()) {
+                    for (const auto& flight : it->second) {
+                        if (!flight->evicted && flight->epoch == visit_epoch_ &&
+                            (mode == RefreshMode::Normal || flight->epoch > min_flight_epoch)) {
+                            join_flight = flight;
+                            break;
                         }
                     }
                 }

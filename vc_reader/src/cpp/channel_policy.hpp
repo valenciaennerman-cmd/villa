@@ -1,6 +1,7 @@
 // Process-local policy shared by every live reader of one array identity,
 // plus bounded in-process (L1) and cross-process (L2) disk-cache provenance stores.
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -8,16 +9,23 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
+#ifndef _WIN32
+#include <pthread.h>
+#include <unistd.h>
+#endif
 #include "atomic_file.hpp"
 #include "lru.hpp"
 #include "platform_io.hpp"
+#include "sigv4.hpp"
 #include "single_flight.hpp"
 #include "memory_cache.hpp"
 #include "channel_decode.hpp"
@@ -109,6 +117,19 @@ struct ChunkLoad {
 };
 
 using ContentDigest = std::array<std::uint64_t, 2>;
+using ShardId = Sha256::Digest;
+
+// Domain-separated SHA-256 identity of a shard location for on-disk provenance.
+// Never persists raw query strings or URL credentials while keeping distinct
+// query-selected resources strictly isolated across processes.
+inline ShardId persisted_shard_id(std::string_view shard_path) noexcept
+{
+    Sha256 hash;
+    static constexpr char kDomain[] = "vc_reader.disk_provenance.shard_id.v1\0";
+    hash.update(kDomain, sizeof(kDomain) - 1);
+    hash.update(shard_path.data(), shard_path.size());
+    return hash.finish();
+}
 
 inline std::uint64_t fmix64(std::uint64_t k) noexcept
 {
@@ -168,11 +189,21 @@ inline ContentDigest hash_bytes_128(const std::uint8_t* data, std::size_t len,
     return {h1, h2};
 }
 
+#if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
+#define VCR_PROCESS_SHARED __attribute__((visibility("default")))
+#else
+#define VCR_PROCESS_SHARED
+#endif
+
 // Bounded, fork-safe process-local L1 registry mapping post-rename disk-cache file
 // identities (device, inode, size, mtime, ctime, content_hash, shard_path, chunk_key,
-// is_missing) to their immutable remote-shard provenance. Backed by DiskProvenanceStore
-// (L2) for cross-process publications and workloads exceeding L1 capacity.
-class DiskProvenanceRegistry {
+// is_missing) to their immutable remote-shard provenance. Publication sequence numbers
+// are assigned strictly AFTER atomic rename (actual visibility), while in-flight
+// renames are tracked by their temporary file's unique `(device, inode)` so a paused
+// writer never misclassifies a competing writer's pre-existing destination file.
+// Backed by DiskProvenanceStore (L2) for cross-process publications and workloads
+// exceeding L1 capacity.
+class VCR_PROCESS_SHARED DiskProvenanceRegistry {
     struct Entry {
         std::uint64_t device = 0;
         std::uint64_t inode = 0;
@@ -187,6 +218,17 @@ class DiskProvenanceRegistry {
         ProvenancePtr provenance;
         std::uint64_t publish_seq = 0;
         std::int64_t published_ns = 0;
+    };
+    struct FileId {
+        std::uint64_t device = 0;
+        std::uint64_t inode = 0;
+        bool operator==(const FileId&) const noexcept = default;
+    };
+    struct FileIdHash {
+        std::size_t operator()(const FileId& id) const noexcept
+        {
+            return static_cast<std::size_t>(fmix64(id.device ^ (id.inode * 0x9e3779b97f4a7c15ULL)));
+        }
     };
     static constexpr std::size_t kMaxEntries = 8192;
 
@@ -211,26 +253,26 @@ class DiskProvenanceRegistry {
         return key;
     }
 
-    static std::string make_inflight_key(const std::string& layer_root, const std::string& chunk_key,
-                                         bool is_missing)
+    void disarm_inflight_locked(const FileId& id)
     {
-        std::string key;
-        key.reserve(layer_root.size() + chunk_key.size() + 2);
-        key.append(layer_root);
-        key.push_back('\0');
-        key.append(chunk_key);
-        key.push_back(is_missing ? '\1' : '\0');
-        return key;
+        auto it = inflight_inodes_.find(id);
+        if (it == inflight_inodes_.end())
+            return;
+        if (it->second <= 1)
+            inflight_inodes_.erase(it);
+        else
+            --it->second;
     }
 
     long pid_ = platform::process_id();
     std::atomic<std::uint64_t> publish_seq_{0};
     std::mutex mutex_;
     Lru<Entry> entries_{kMaxEntries};
-    std::unordered_map<std::string, std::vector<std::uint64_t>> inflight_;
+    std::uint64_t evicted_max_publish_seq_ = 0;
+    std::unordered_map<FileId, std::size_t, FileIdHash> inflight_inodes_;
 
 public:
-    static DiskProvenanceRegistry& instance()
+    VCR_PROCESS_SHARED static DiskProvenanceRegistry& instance()
     {
         static std::atomic<DiskProvenanceRegistry*> current{new DiskProvenanceRegistry};
         auto* reg = current.load(std::memory_order_acquire);
@@ -253,39 +295,41 @@ public:
         return publish_seq_.load(std::memory_order_acquire);
     }
 
-    class ScopedDiskPublish {
+    // Tracks one in-flight atomic rename by the temporary file's exact `(device, inode)`.
+    // Armed immediately before `replace_file` and disarmed atomically with L1 insertion
+    // (or on destruction if publication throws/aborts).
+    class InflightRenameGuard {
+        friend class DiskProvenanceRegistry;
         DiskProvenanceRegistry* reg_ = nullptr;
-        std::string key_;
-        std::uint64_t seq_ = 0;
+        FileId file_id_{};
+        bool armed_ = false;
 
     public:
-        ScopedDiskPublish(const std::string& layer_root, const std::string& chunk_key,
-                          bool is_missing, std::uint64_t seq)
-            : reg_(&instance()), key_(make_inflight_key(layer_root, chunk_key, is_missing)), seq_(seq)
+        InflightRenameGuard() = default;
+        InflightRenameGuard(const InflightRenameGuard&) = delete;
+        InflightRenameGuard& operator=(const InflightRenameGuard&) = delete;
+        ~InflightRenameGuard() { disarm(); }
+
+        void arm(const platform::FileStat& pre_stat)
         {
-            if (seq_ == 0 || layer_root.empty()) {
-                reg_ = nullptr;
+            disarm();
+            if (pre_stat.inode == 0)
                 return;
-            }
+            reg_ = &instance();
+            file_id_ = FileId{pre_stat.device, pre_stat.inode};
             std::lock_guard lock(reg_->mutex_);
-            reg_->inflight_[key_].push_back(seq_);
+            ++reg_->inflight_inodes_[file_id_];
+            armed_ = true;
         }
-        ScopedDiskPublish(const ScopedDiskPublish&) = delete;
-        ScopedDiskPublish& operator=(const ScopedDiskPublish&) = delete;
-        ~ScopedDiskPublish()
+
+        void disarm()
         {
-            if (!reg_)
+            if (!armed_ || !reg_)
                 return;
             std::lock_guard lock(reg_->mutex_);
-            auto it = reg_->inflight_.find(key_);
-            if (it == reg_->inflight_.end())
-                return;
-            auto& vec = it->second;
-            auto pos = std::find(vec.begin(), vec.end(), seq_);
-            if (pos != vec.end())
-                vec.erase(pos);
-            if (vec.empty())
-                reg_->inflight_.erase(it);
+            reg_->disarm_inflight_locked(file_id_);
+            armed_ = false;
+            reg_ = nullptr;
         }
     };
 
@@ -293,22 +337,36 @@ public:
                 bool is_missing, ProvenancePtr provenance,
                 bool has_content_hash = false, ContentDigest content_hash = {0, 0},
                 std::uint64_t publish_seq = 0, std::int64_t published_ns = 0,
-                bool from_l2_promotion = false)
+                bool from_l2_promotion = false,
+                InflightRenameGuard* disarm_guard = nullptr)
     {
-        if (!provenance || !provenance->valid)
+        if (!provenance || !provenance->valid) {
+            if (disarm_guard)
+                disarm_guard->disarm();
             return;
+        }
+        auto key = make_key(st.device, st.inode, shard_path, chunk_key, is_missing);
+        std::lock_guard lock(mutex_);
         if (!from_l2_promotion) {
             if (publish_seq == 0)
                 publish_seq = next_publish_seq();
             if (published_ns == 0)
                 published_ns = current_realtime_ns();
         }
-        auto key = make_key(st.device, st.inode, shard_path, chunk_key, is_missing);
-        std::lock_guard lock(mutex_);
+        while (entries_.size() >= entries_.limit() && !entries_.peek(key)) {
+            if (const auto* oldest = entries_.oldest(); oldest && oldest->publish_seq > evicted_max_publish_seq_)
+                evicted_max_publish_seq_ = oldest->publish_seq;
+            entries_.pop_oldest();
+        }
         entries_.put(key, Entry{st.device, st.inode, st.size, st.modified, st.changed,
                                 std::move(shard_path), std::move(chunk_key), is_missing,
                                 has_content_hash, content_hash, std::move(provenance),
                                 publish_seq, published_ns}, 1);
+        if (disarm_guard && disarm_guard->armed_ && disarm_guard->reg_ == this) {
+            disarm_inflight_locked(disarm_guard->file_id_);
+            disarm_guard->armed_ = false;
+            disarm_guard->reg_ = nullptr;
+        }
     }
 
     ProvenancePtr lookup(const platform::FileStat& st, const std::string& shard_path,
@@ -338,22 +396,22 @@ public:
         return rec->provenance;
     }
 
-    std::optional<bool> published_after(const platform::FileStat& st, const std::string& layer_root,
+    std::optional<bool> published_after(const platform::FileStat& st,
                                         const std::string& shard_path, const std::string& chunk_key,
                                         bool is_missing, std::uint64_t disk_start_seq,
-                                        std::int64_t start_realtime_ns)
+                                        std::int64_t start_realtime_ns,
+                                        bool* out_evicted_after = nullptr)
     {
-        const auto inf_key = make_inflight_key(layer_root, chunk_key, is_missing);
         const auto key = make_key(st.device, st.inode, shard_path, chunk_key, is_missing);
         std::lock_guard lock(mutex_);
-        if (const auto it = inflight_.find(inf_key); it != inflight_.end()) {
-            for (const auto s : it->second)
-                if (s > disk_start_seq)
-                    return true;
-        }
+        if (st.inode != 0 && inflight_inodes_.contains(FileId{st.device, st.inode}))
+            return true;
         const auto* rec = entries_.get(key);
-        if (!rec)
+        if (!rec) {
+            if (out_evicted_after)
+                *out_evicted_after = evicted_max_publish_seq_ > disk_start_seq;
             return std::nullopt;
+        }
         if (rec->device != st.device ||
             rec->inode != st.inode ||
             rec->size != st.size ||
@@ -363,8 +421,11 @@ public:
             rec->changed.nanoseconds != st.changed.nanoseconds ||
             rec->is_missing != is_missing ||
             rec->chunk_key != chunk_key ||
-            rec->shard_path != shard_path)
+            rec->shard_path != shard_path) {
+            if (out_evicted_after)
+                *out_evicted_after = evicted_max_publish_seq_ > disk_start_seq;
             return std::nullopt;
+        }
         if (rec->publish_seq != 0)
             return rec->publish_seq > disk_start_seq;
         if (rec->published_ns != 0)
@@ -375,15 +436,17 @@ public:
 
 // Bounded cross-process L2 provenance store under <layer_root>/.vc_reader_prov/.
 // Stores up to kBuckets * kMaxBucketEntries entries in fixed-count hash bucket files
-// published via AtomicFile under a per-bucket lock; reads are lock-free and integrity-checked.
-class DiskProvenanceStore {
+// published via AtomicFile under a fork-safe per-bucket lock; reads are lock-free and
+// integrity-checked. Format V3 stores only the SHA-256 `shard_id` (never raw URLs or
+// query credentials); older V1/V2 bucket files are invalidated on read and replaced on
+// the next write to that bucket.
+class VCR_PROCESS_SHARED DiskProvenanceStore {
     static constexpr std::size_t kBuckets = 256;
     static constexpr std::size_t kMaxBucketEntries = 128;
     static constexpr std::size_t kMaxStringBytes = 4096;
     static constexpr std::size_t kMaxBucketBytes = std::size_t(2) << 20;
     static constexpr std::size_t kHeaderBytes = 8 + 4 + 16;
-    static constexpr char kMagicV1[8] = {'V', 'C', 'R', 'P', 'R', 'O', 'V', '1'};
-    static constexpr char kMagicV2[8] = {'V', 'C', 'R', 'P', 'R', 'O', 'V', '2'};
+    static constexpr char kMagicV3[8] = {'V', 'C', 'R', 'P', 'R', 'O', 'V', '3'};
 
     struct Record {
         std::uint64_t device = 0;
@@ -395,41 +458,136 @@ class DiskProvenanceStore {
         std::uint64_t index_hash = 0;
         std::int64_t published_ns = 0;
         ContentDigest content_hash{0, 0};
+        ShardId shard_id{};
         bool is_missing = false;
         bool exists = true;
         bool has_content_hash = false;
-        std::string shard_path;
         std::string chunk_key;
         std::string etag;
         std::string modified_hdr;
     };
 
-    struct MutexTable {
+    struct BucketLockTable {
         long pid = platform::process_id();
-        std::array<std::mutex, kBuckets> locks;
+        std::array<std::mutex, kBuckets> bucket_locks;
+#ifndef _WIN32
+        // Guards ONLY open_file()/close() + active_lock_fds[bucket] registration,
+        // NEVER flock() or bucket disk I/O, so fork() never deadlocks on a paused
+        // holder and atfork_child() always closes every inherited bucket lock fd
+        // without calling flock(LOCK_UN) (preserving the parent's lock).
+        pthread_mutex_t fd_mutex = PTHREAD_MUTEX_INITIALIZER;
+        std::array<int, kBuckets> active_lock_fds;
+        BucketLockTable() { active_lock_fds.fill(-1); }
+#endif
     };
 
-    static std::mutex& bucket_mutex(std::size_t bucket)
+    VCR_PROCESS_SHARED static std::atomic<BucketLockTable*>& table_slot()
     {
-        static std::atomic<MutexTable*> table{new MutexTable};
-        auto* cur = table.load(std::memory_order_acquire);
-        if (cur->pid != platform::process_id()) {
-            auto* fresh = new MutexTable;
-            if (table.compare_exchange_strong(cur, fresh, std::memory_order_acq_rel)) cur = fresh;
-            else delete fresh;
-        }
-        return cur->locks[bucket & (kBuckets - 1)];
+        static std::atomic<BucketLockTable*> table{new BucketLockTable};
+        return table;
     }
 
-    static std::size_t bucket_of(const std::string& shard_path, const std::string& chunk_key, bool is_missing)
+#ifndef _WIN32
+    VCR_PROCESS_SHARED static pthread_mutex_t& fork_guard()
     {
-        std::string key;
-        key.reserve(shard_path.size() + chunk_key.size() + 2);
-        key.append(shard_path);
-        key.push_back('\0');
-        key.append(chunk_key);
-        key.push_back(is_missing ? '\1' : '\0');
-        const auto h = hash_bytes_128(reinterpret_cast<const std::uint8_t*>(key.data()), key.size());
+        static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+        return m;
+    }
+
+    VCR_PROCESS_SHARED static BucketLockTable*& atfork_locked_slot()
+    {
+        static BucketLockTable* locked = nullptr;
+        return locked;
+    }
+
+    VCR_PROCESS_SHARED static pthread_once_t& atfork_once()
+    {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        return once;
+    }
+
+    VCR_PROCESS_SHARED static void atfork_prepare() noexcept
+    {
+        ::pthread_mutex_lock(&fork_guard());
+        auto* cur = table_slot().load(std::memory_order_acquire);
+        ::pthread_mutex_lock(&cur->fd_mutex);
+        atfork_locked_slot() = cur;
+    }
+
+    VCR_PROCESS_SHARED static void atfork_parent() noexcept
+    {
+        auto* cur = atfork_locked_slot();
+        atfork_locked_slot() = nullptr;
+        if (cur)
+            ::pthread_mutex_unlock(&cur->fd_mutex);
+        ::pthread_mutex_unlock(&fork_guard());
+    }
+
+    VCR_PROCESS_SHARED static void atfork_child() noexcept
+    {
+        auto* cur = atfork_locked_slot();
+        atfork_locked_slot() = nullptr;
+        if (cur) {
+            for (int& fd : cur->active_lock_fds) {
+                if (fd >= 0) {
+                    ::close(fd);
+                    fd = -1;
+                }
+            }
+            ::pthread_mutex_unlock(&cur->fd_mutex);
+        }
+        ::pthread_mutex_unlock(&fork_guard());
+    }
+
+    VCR_PROCESS_SHARED static void register_atfork_once() noexcept
+    {
+        ::pthread_atfork(&atfork_prepare, &atfork_parent, &atfork_child);
+    }
+
+    VCR_PROCESS_SHARED static void ensure_atfork_registered()
+    {
+        ::pthread_once(&atfork_once(), &register_atfork_once);
+    }
+#endif
+
+    static BucketLockTable& bucket_table()
+    {
+#ifndef _WIN32
+        ensure_atfork_registered();
+#endif
+        auto& slot = table_slot();
+        auto* cur = slot.load(std::memory_order_acquire);
+        const long pid = platform::process_id();
+        if (cur->pid == pid)
+            return *cur;
+#ifndef _WIN32
+        ::pthread_mutex_lock(&fork_guard());
+        cur = slot.load(std::memory_order_acquire);
+        if (cur->pid != pid) {
+            auto* fresh = new BucketLockTable;
+            slot.store(fresh, std::memory_order_release);
+            cur = fresh;
+        }
+        ::pthread_mutex_unlock(&fork_guard());
+        return *cur;
+#else
+        auto* fresh = new BucketLockTable;
+        if (slot.compare_exchange_strong(cur, fresh, std::memory_order_acq_rel))
+            return *fresh;
+        delete fresh;
+        return *cur;
+#endif
+    }
+
+    static std::size_t bucket_of(const ShardId& shard_id, const std::string& chunk_key, bool is_missing)
+    {
+        std::vector<std::uint8_t> key;
+        key.reserve(shard_id.size() + chunk_key.size() + 2);
+        key.insert(key.end(), shard_id.begin(), shard_id.end());
+        key.push_back(0);
+        key.insert(key.end(), chunk_key.begin(), chunk_key.end());
+        key.push_back(is_missing ? 1 : 0);
+        const auto h = hash_bytes_128(key.data(), key.size());
         return static_cast<std::size_t>(h[0] & (kBuckets - 1));
     }
 
@@ -480,9 +638,11 @@ class DiskProvenanceStore {
         return true;
     }
 
-    static bool read_bucket_file(const std::filesystem::path& path, std::vector<Record>& records)
+    static bool read_bucket_file(const std::filesystem::path& path, std::vector<Record>& records,
+                                 std::int64_t& evicted_max_published_ns)
     {
         records.clear();
+        evicted_max_published_ns = 0;
         const int fd = platform::open_file(path, O_RDONLY);
         if (fd < 0)
             return false;
@@ -490,7 +650,7 @@ class DiskProvenanceStore {
         bool ok = false;
         platform::FileStat st{};
         if (platform::fstat(fd, st) == 0 && st.regular &&
-            st.size >= static_cast<std::int64_t>(kHeaderBytes) &&
+            st.size >= static_cast<std::int64_t>(kHeaderBytes + sizeof(std::int64_t)) &&
             static_cast<std::size_t>(st.size) <= kMaxBucketBytes) {
             raw.resize(static_cast<std::size_t>(st.size));
             std::size_t got = 0;
@@ -504,9 +664,7 @@ class DiskProvenanceStore {
             ok = (got == raw.size());
         }
         ::close(fd);
-        const bool is_v2 = ok && std::memcmp(raw.data(), kMagicV2, 8) == 0;
-        const bool is_v1 = ok && !is_v2 && std::memcmp(raw.data(), kMagicV1, 8) == 0;
-        if (!is_v1 && !is_v2)
+        if (!ok || std::memcmp(raw.data(), kMagicV3, 8) != 0)
             return false;
         std::uint32_t count = 0;
         ContentDigest expected_hash{0, 0};
@@ -520,6 +678,8 @@ class DiskProvenanceStore {
             return false;
         const std::uint8_t* cur = raw.data() + kHeaderBytes;
         const std::uint8_t* end = raw.data() + raw.size();
+        if (!read_pod(cur, end, evicted_max_published_ns))
+            return false;
         records.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             Record rec;
@@ -533,15 +693,16 @@ class DiskProvenanceStore {
                 !read_pod(cur, end, rec.changed.nanoseconds) ||
                 !read_pod(cur, end, rec.total) ||
                 !read_pod(cur, end, rec.index_hash) ||
-                (is_v2 && !read_pod(cur, end, rec.published_ns)) ||
+                !read_pod(cur, end, rec.published_ns) ||
                 !read_pod(cur, end, rec.content_hash[0]) ||
                 !read_pod(cur, end, rec.content_hash[1]) ||
                 !read_pod(cur, end, flags) ||
-                !read_str(cur, end, rec.shard_path) ||
+                !read_pod(cur, end, rec.shard_id) ||
                 !read_str(cur, end, rec.chunk_key) ||
                 !read_str(cur, end, rec.etag) ||
                 !read_str(cur, end, rec.modified_hdr)) {
                 records.clear();
+                evicted_max_published_ns = 0;
                 return false;
             }
             rec.is_missing = (flags & 1u) != 0;
@@ -552,13 +713,15 @@ class DiskProvenanceStore {
         return cur == end;
     }
 
-    static std::vector<std::uint8_t> serialize_bucket(const std::vector<Record>& records)
+    static std::vector<std::uint8_t> serialize_bucket(const std::vector<Record>& records,
+                                                      std::int64_t evicted_max_published_ns)
     {
         std::vector<std::uint8_t> out;
         out.resize(kHeaderBytes);
-        std::memcpy(out.data(), kMagicV2, 8);
+        std::memcpy(out.data(), kMagicV3, 8);
         const std::uint32_t count = static_cast<std::uint32_t>(records.size());
         std::memcpy(out.data() + 8, &count, 4);
+        append_pod(out, evicted_max_published_ns);
         for (const auto& rec : records) {
             const std::uint8_t flags = static_cast<std::uint8_t>(
                 (rec.is_missing ? 1u : 0u) |
@@ -577,7 +740,7 @@ class DiskProvenanceStore {
             append_pod(out, rec.content_hash[0]);
             append_pod(out, rec.content_hash[1]);
             append_pod(out, flags);
-            append_str(out, rec.shard_path);
+            append_pod(out, rec.shard_id);
             append_str(out, rec.chunk_key);
             append_str(out, rec.etag);
             append_str(out, rec.modified_hdr);
@@ -592,43 +755,89 @@ public:
     struct LookupResult {
         ProvenancePtr provenance;
         std::int64_t published_ns = 0;
+        std::int64_t bucket_evicted_max_published_ns = 0;
     };
 
     static void record(const std::string& layer_root, const platform::FileStat& st,
                        const std::string& shard_path, const std::string& chunk_key,
                        bool is_missing, const ProvenancePtr& provenance,
                        bool has_content_hash, ContentDigest content_hash,
-                       std::int64_t published_ns = 0)
+                       std::int64_t published_ns = 0,
+                       const std::function<bool(std::size_t)>& free_space_ok = {})
     {
-        if (layer_root.empty() || !provenance || !provenance->valid)
+        if (layer_root.empty() || shard_path.empty() || !provenance || !provenance->valid)
             return;
-        if (shard_path.size() > kMaxStringBytes || chunk_key.size() > kMaxStringBytes ||
+        if (chunk_key.size() > kMaxStringBytes ||
             provenance->etag.size() > kMaxStringBytes || provenance->modified.size() > kMaxStringBytes)
             return;
         if (published_ns == 0)
             published_ns = current_realtime_ns();
         try {
-            const std::size_t bucket = bucket_of(shard_path, chunk_key, is_missing);
-            std::lock_guard lock(bucket_mutex(bucket));
+            // Honor the disk free-space floor BEFORE creating `.vc_reader_prov/` or lock files.
+            const std::size_t min_bucket_bytes =
+                kHeaderBytes + sizeof(std::int64_t) + 128 +
+                chunk_key.size() + provenance->etag.size() + provenance->modified.size();
+            if (free_space_ok && !free_space_ok(min_bucket_bytes))
+                return;
+
+            const ShardId shard_id = persisted_shard_id(shard_path);
+            const std::size_t bucket = bucket_of(shard_id, chunk_key, is_missing);
+            auto& table = bucket_table();
+            std::lock_guard lock(table.bucket_locks[bucket]);
+
+            if (free_space_ok && !free_space_ok(min_bucket_bytes))
+                return;
+
             const auto dir = utf8Path(layer_root) / ".vc_reader_prov";
             std::error_code ec;
             std::filesystem::create_directories(dir, ec);
             if (ec)
                 return;
+
             const auto lock_path = dir / bucket_name(bucket, "lock");
-            const int lfd = platform::open_file(lock_path, O_RDWR | O_CREAT, 0644);
+            int lfd = -1;
+#ifndef _WIN32
+            ::pthread_mutex_lock(&table.fd_mutex);
+            lfd = platform::open_file(lock_path, O_RDWR | O_CREAT, 0644);
+            if (lfd >= 0)
+                table.active_lock_fds[bucket] = lfd;
+            ::pthread_mutex_unlock(&table.fd_mutex);
+#else
+            lfd = platform::open_file(lock_path, O_RDWR | O_CREAT, 0644);
+#endif
             if (lfd < 0)
                 return;
-            struct FdGuard { int fd; ~FdGuard() { if (fd >= 0) ::close(fd); } } guard{lfd};
+            struct FdGuard {
+                BucketLockTable& tbl;
+                std::size_t idx;
+                int fd;
+                ~FdGuard()
+                {
+                    if (fd < 0)
+                        return;
+#ifndef _WIN32
+                    ::pthread_mutex_lock(&tbl.fd_mutex);
+                    tbl.active_lock_fds[idx] = -1;
+                    ::close(fd);
+                    ::pthread_mutex_unlock(&tbl.fd_mutex);
+#else
+                    (void)tbl;
+                    (void)idx;
+                    ::close(fd);
+#endif
+                }
+            } guard{table, bucket, lfd};
+
             while (platform::lock_exclusive(lfd, true) != 0) {
                 if (errno == EINTR) continue;
                 return;
             }
             const auto bin_path = dir / bucket_name(bucket, "bin");
             std::vector<Record> records;
-            read_bucket_file(bin_path, records);
+            std::int64_t evicted_max_published_ns = 0;
+            read_bucket_file(bin_path, records, evicted_max_published_ns);
             std::erase_if(records, [&](const Record& r) {
-                return r.is_missing == is_missing && r.chunk_key == chunk_key && r.shard_path == shard_path;
+                return r.is_missing == is_missing && r.chunk_key == chunk_key && r.shard_id == shard_id;
             });
             Record next;
             next.device = st.device;
@@ -640,17 +849,27 @@ public:
             next.index_hash = provenance->index_hash;
             next.published_ns = published_ns;
             next.content_hash = content_hash;
+            next.shard_id = shard_id;
             next.is_missing = is_missing;
             next.exists = provenance->exists;
             next.has_content_hash = has_content_hash;
-            next.shard_path = shard_path;
             next.chunk_key = chunk_key;
             next.etag = provenance->etag;
             next.modified_hdr = provenance->modified;
             records.push_back(std::move(next));
-            if (records.size() > kMaxBucketEntries)
-                records.erase(records.begin(), records.begin() + static_cast<std::ptrdiff_t>(records.size() - kMaxBucketEntries));
-            const auto bytes = serialize_bucket(records);
+            if (records.size() > kMaxBucketEntries) {
+                const std::size_t drop = records.size() - kMaxBucketEntries;
+                for (std::size_t i = 0; i < drop; ++i) {
+                    if (records[i].published_ns > evicted_max_published_ns)
+                        evicted_max_published_ns = records[i].published_ns;
+                }
+                records.erase(records.begin(), records.begin() + static_cast<std::ptrdiff_t>(drop));
+            }
+            const auto bytes = serialize_bucket(records, evicted_max_published_ns);
+            // Atomic replacement stages `bytes.size()` in a temporary file while the existing
+            // bucket (if any) remains on disk, so verify the full temporary size before writing.
+            if (free_space_ok && !free_space_ok(bytes.size()))
+                return;
             AtomicFile out(utf8String(bin_path));
             out.write(bytes.data(), bytes.size());
             out.publish(false);
@@ -670,16 +889,18 @@ public:
         if (st.inode == 0 && !is_missing && !content_hash && !stat_only_time_check)
             return {};
         try {
-            const std::size_t bucket = bucket_of(shard_path, chunk_key, is_missing);
+            const ShardId shard_id = persisted_shard_id(shard_path);
+            const std::size_t bucket = bucket_of(shard_id, chunk_key, is_missing);
             const auto bin_path = utf8Path(layer_root) / ".vc_reader_prov" / bucket_name(bucket, "bin");
             std::vector<Record> records;
-            if (!read_bucket_file(bin_path, records))
+            std::int64_t evicted_max_published_ns = 0;
+            if (!read_bucket_file(bin_path, records, evicted_max_published_ns))
                 return {};
             for (auto it = records.rbegin(); it != records.rend(); ++it) {
                 const auto& rec = *it;
                 if (rec.is_missing != is_missing ||
                     rec.chunk_key != chunk_key ||
-                    rec.shard_path != shard_path ||
+                    rec.shard_id != shard_id ||
                     rec.device != st.device ||
                     rec.inode != st.inode ||
                     rec.size != st.size ||
@@ -693,13 +914,14 @@ public:
                 auto p = std::make_shared<ChunkProvenance>();
                 p->valid = true;
                 p->exists = rec.exists;
-                p->shard_path = rec.shard_path;
+                p->shard_path = shard_path;
                 p->etag = rec.etag;
                 p->modified = rec.modified_hdr;
                 p->total = rec.total;
                 p->index_hash = rec.index_hash;
-                return {std::move(p), rec.published_ns};
+                return {std::move(p), rec.published_ns, evicted_max_published_ns};
             }
+            return {{}, 0, evicted_max_published_ns};
         } catch (...) {
         }
         return {};
@@ -717,16 +939,21 @@ inline void record_disk_provenance(const std::string& layer_root, const platform
                                    const std::string& shard_path, const std::string& chunk_key,
                                    bool is_missing, const ProvenancePtr& provenance,
                                    bool has_content_hash, ContentDigest content_hash,
-                                   std::uint64_t publish_seq = 0)
+                                   const std::function<bool(std::size_t)>& free_space_ok = {},
+                                   DiskProvenanceRegistry::InflightRenameGuard* disarm_guard = nullptr)
 {
-    if (!provenance || !provenance->valid)
+    if (!provenance || !provenance->valid) {
+        if (disarm_guard)
+            disarm_guard->disarm();
         return;
+    }
     const std::int64_t now_ns = current_realtime_ns();
     DiskProvenanceRegistry::instance().record(
         st, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
-        publish_seq, now_ns, /*from_l2_promotion=*/false);
+        /*publish_seq=*/0, now_ns, /*from_l2_promotion=*/false, disarm_guard);
     DiskProvenanceStore::record(
-        layer_root, st, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash, now_ns);
+        layer_root, st, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
+        now_ns, free_space_ok);
 }
 
 inline ProvenancePtr lookup_disk_provenance(const std::string& layer_root, const platform::FileStat& st,
@@ -753,18 +980,21 @@ inline bool disk_entry_published_after(const std::string& layer_root, const plat
                                        std::int64_t start_realtime_ns)
 {
     auto& reg = DiskProvenanceRegistry::instance();
-    if (auto in_mem = reg.published_after(st, layer_root, shard_path, chunk_key, is_missing,
-                                          disk_start_seq, start_realtime_ns))
+    bool l1_evicted_after = false;
+    if (auto in_mem = reg.published_after(st, shard_path, chunk_key, is_missing,
+                                          disk_start_seq, start_realtime_ns, &l1_evicted_after))
         return *in_mem;
     const std::int64_t changed_ns = st.changed.seconds * 1000000000LL + st.changed.nanoseconds;
     if (changed_ns > start_realtime_ns)
         return true;
     constexpr std::int64_t kCoarseClockWindowNs = 100000000LL; // 100 ms coarse-jiffy disambiguation window
-    if (!shard_path.empty() && changed_ns + kCoarseClockWindowNs >= start_realtime_ns) {
+    if (!shard_path.empty() && (changed_ns == 0 || changed_ns + kCoarseClockWindowNs >= start_realtime_ns)) {
         const auto hit = DiskProvenanceStore::lookup_with_time(
             layer_root, st, shard_path, chunk_key, is_missing, nullptr, /*stat_only_time_check=*/true);
         if (hit.provenance && hit.provenance->valid && hit.published_ns != 0)
             return hit.published_ns > start_realtime_ns;
+        if (l1_evicted_after || hit.bucket_evicted_max_published_ns > start_realtime_ns)
+            return true;
     }
     return false;
 }

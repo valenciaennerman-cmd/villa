@@ -61,26 +61,45 @@ public:
     }
     // Renames the temporary over `path`. `durable` first syncs the file to disk and, after
     // the rename, its directory, so the published file survives a crash; otherwise the OS
-    // writes back in its own time (chunk and cache writes). When `published_stat` is given,
-    // fills it with the post-rename FileStat (including updated ctime) and returns true on success.
-    bool publish(bool durable = false, platform::FileStat* published_stat = nullptr)
+    // writes back in its own time (chunk and cache writes). When `before_rename` is given,
+    // invokes it with the temporary file's pre-rename FileStat immediately before `replace_file`
+    // (while the temporary's `(device, inode)` is still unique and unpublished). When
+    // `published_stat` is given, fills it with the post-rename FileStat (including updated
+    // ctime) and returns true on success.
+    bool publish(bool durable = false, platform::FileStat* published_stat = nullptr,
+                 const std::function<void(const platform::FileStat&)>& before_rename = {})
     {
         if (durable && platform::fsync(fd_)) throw std::system_error(errno, std::generic_category(), "fsync " + tmp_);
         const int fd = fd_;
         fd_ = -1;
         bool stat_ok = false;
 #ifdef _WIN32
+        platform::FileStat pre_stat{};
+        const bool have_pre = (before_rename || published_stat) && platform::fstat(fd, pre_stat) == 0;
+        if (before_rename && have_pre)
+            before_rename(pre_stat);
         if (::close(fd)) throw std::system_error(errno, std::generic_category(), "close " + tmp_);
         platform::replace_file(utf8Path(tmp_), utf8Path(path_), durable);
         tmp_.clear();
         if (published_stat) {
             const int rfd = platform::open_file(utf8Path(path_), O_RDONLY);
             if (rfd >= 0) {
-                stat_ok = platform::fstat(rfd, *published_stat) == 0;
+                platform::FileStat post{};
+                if (platform::fstat(rfd, post) == 0 &&
+                    (!have_pre || pre_stat.inode == 0 ||
+                     (post.device == pre_stat.device && post.inode == pre_stat.inode))) {
+                    *published_stat = post;
+                    stat_ok = true;
+                }
                 ::close(rfd);
             }
         }
 #else
+        if (before_rename) {
+            platform::FileStat pre_stat{};
+            if (platform::fstat(fd, pre_stat) == 0)
+                before_rename(pre_stat);
+        }
         try {
             platform::replace_file(utf8Path(tmp_), utf8Path(path_), durable);
         } catch (...) {
@@ -104,12 +123,13 @@ private:
 };
 
 inline void atomic_write(const std::string& path, const std::uint8_t* data, std::size_t n,
-                         const std::function<void(const platform::FileStat&)>& after_publish = {})
+                         const std::function<void(const platform::FileStat&)>& after_publish = {},
+                         const std::function<void(const platform::FileStat&)>& before_rename = {})
 {
     AtomicFile file(path);
     file.write(data, n);
     platform::FileStat st;
-    if (file.publish(false, after_publish ? &st : nullptr) && after_publish)
+    if (file.publish(false, after_publish ? &st : nullptr, before_rename) && after_publish)
         after_publish(st);
 }
 

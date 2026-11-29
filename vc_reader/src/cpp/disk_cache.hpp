@@ -128,7 +128,8 @@ public:
     // owned_file also registers non-Zarr payloads for startup reconciliation.
     // They share the same budget and atomic publication as numeric chunks.
     void write(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false,
-               const std::function<void(const platform::FileStat&)>& after_publish = {})
+               const std::function<void(const platform::FileStat&)>& after_publish = {},
+               const std::function<void(const platform::FileStat&)>& before_rename = {})
     {
         check_path(path);
         if (!leaves_free_space(size))
@@ -137,23 +138,26 @@ public:
         // only serialize on the rename, accounting and eviction. Unpublished, it is unlinked.
         AtomicFile file(path);
         file.write(data, size);
-        std::lock_guard lock(mutex_);
-        transaction([&] {
-            const auto available = number("SELECT max_bytes FROM budget WHERE id=1") - reserved_bytes();
-            if (size > static_cast<std::uint64_t>(available))
-                return;  // A chunk larger than the budget is served without caching.
-            evict_to(available - static_cast<std::int64_t>(size));
-            platform::FileStat st;
-            const bool have_stat = file.publish(false, after_publish ? &st : nullptr);
-            record(path, static_cast<std::int64_t>(size));
-            if (owned_file) {
-                Statement owned(db_, "INSERT OR IGNORE INTO files(path) VALUES(?)");
-                owned.text(1, path); owned.step();
-            }
-            evict();
-            if (after_publish && have_stat)
-                after_publish(st);
-        });
+        platform::FileStat st{};
+        bool have_stat = false;
+        {
+            std::lock_guard lock(mutex_);
+            transaction([&] {
+                const auto available = number("SELECT max_bytes FROM budget WHERE id=1") - reserved_bytes();
+                if (size > static_cast<std::uint64_t>(available))
+                    return;  // A chunk larger than the budget is served without caching.
+                evict_to(available - static_cast<std::int64_t>(size));
+                have_stat = file.publish(false, after_publish ? &st : nullptr, before_rename);
+                record(path, static_cast<std::int64_t>(size));
+                if (owned_file) {
+                    Statement owned(db_, "INSERT OR IGNORE INTO files(path) VALUES(?)");
+                    owned.text(1, path); owned.step();
+                }
+                evict();
+            });
+        }
+        if (after_publish && have_stat)
+            after_publish(st);
     }
 
     std::int64_t max_bytes()
@@ -178,6 +182,9 @@ public:
 
     // Whether the last write was skipped to keep the disk's free space.
     bool low_space() const noexcept { return low_space_.load(std::memory_order_relaxed); }
+
+    // Whether writing `size` additional bytes under this root honors the configured free-space floor.
+    bool check_free_space(std::size_t size) { return leaves_free_space(size); }
 
     // The bytes this budget accounts for.
     std::int64_t total_bytes()
@@ -528,7 +535,9 @@ private:
             low_space_.store(false, std::memory_order_relaxed);  // nothing is skipped without a floor
             return true;
         }
-        const bool enough = std::filesystem::space(root_).available >= wanted + size;
+        std::error_code ec;
+        const auto info = std::filesystem::space(root_, ec);
+        const bool enough = !ec && info.available >= wanted && (info.available - wanted) >= size;
         if (!enough && !low_space_warned_.exchange(true, std::memory_order_relaxed))
             std::cerr << "vc_reader: under " << wanted << " bytes free on the disk of " << utf8String(root_)
                       << "; no longer caching chunks there (reads continue from the network)\n";
