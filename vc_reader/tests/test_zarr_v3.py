@@ -4880,7 +4880,8 @@ class V3RemoteTests(RemoteFixtureCase):
                                 seen_ranges = list(c2_calls['reader_ranges'])
                             self.fail(f'wb_in_http timeout: rc={rc}, ranges={seen_ranges!r}, out={out_b!r}, err={err_b!r}')
 
-                        # 2. Start Writer A -> fetches bytes=128-191, renames c2 (ino_a), commits SQLite, blocks on flock!
+                        # 2. Start Writer A -> fetches bytes=128-191, reserves + renames c2 (ino_a), finalizes its
+                        #    publication-log row, blocks on flock!
                         wa_proc = subprocess.Popen([sys.executable, '-c', writer_code], env=sub_env,
                                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                         deadline = time.monotonic() + 10.0
@@ -4892,7 +4893,10 @@ class V3RemoteTests(RemoteFixtureCase):
                         deadline = time.monotonic() + 10.0
                         while time.monotonic() < deadline:
                             with sqlite3.connect(f'file:{dbp}?mode=ro', uri=True) as conn:
-                                if conn.execute('SELECT COUNT(*) FROM pub_inodes WHERE inode=?', (ino_a,)).fetchone()[0] > 0:
+                                # Finalized (pub_seq > 0): its pending row exists from before the rename,
+                                # so only a finalized row says Writer A left its SQLite transactions.
+                                if conn.execute('SELECT COUNT(*) FROM pub_inodes WHERE inode=? AND pub_seq > 0',
+                                                (ino_a,)).fetchone()[0] > 0:
                                     break
                             time.sleep(0.002)
                         # Freeze Writer A with SIGSTOP while blocked on bucket flock (SQLite tx already committed)!

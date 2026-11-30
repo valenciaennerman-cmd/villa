@@ -13,8 +13,9 @@
 // after it is recognisable from its pending or later-sequenced row. Pending rows are never
 // deleted once their file may be visible: recover_pending() finalizes them.
 // After every committed change of the log (and before any rename it allows) a writer stamps a
-// fresh random token into <root>/.vc_reader_cache.sqlite3-pub, so a reader learns with one
-// pread whether the log changed since its snapshot, without an SQLite read transaction.
+// fresh random token into <root>/.vc_reader_cache.sqlite3-pub (8 bytes, mapped by readers), so
+// a reader learns whether the log changed since its snapshot without any read call or SQLite
+// read transaction.
 #pragma once
 
 #include "chunk_io.hpp"
@@ -59,7 +60,9 @@ public:
         std::size_t recovered = 0;
         try {
             gen_ = File(platform::open_file(root_ / ".vc_reader_cache.sqlite3-pub", O_RDWR | O_CREAT, 0644));
-            if (!gen_)
+            platform::FileStat gst{};
+            // Readers map the 8 bytes; extending never overwrites a token another writer stamped.
+            if (!gen_ || platform::fstat(gen_.fd(), gst) != 0 || (gst.size < 8 && ::ftruncate(gen_.fd(), 8) != 0))
                 throw std::system_error(errno, std::generic_category(), "open cache publication generation");
             // PRAGMA journal_mode=WAL cannot run inside a transaction; when multiple processes
             // create the same new SQLite file simultaneously, SQLite may return SQLITE_BUSY
@@ -1001,8 +1004,6 @@ public:
         for (int attempt = 0; attempt < 2; ++attempt) {
             if (!ensure_open_locked(true))
                 return out;
-            if (gen_fd_ < 0)  // created by the first writer of this version after the index
-                gen_fd_ = platform::open_file(utf8Path(utf8String(db_path_) + "-pub"), O_RDONLY);
             out.generation = read_generation_locked();  // before the transaction: see check_published_after
             if (with_pending && out.generation != kUnknownGeneration && last_.state.valid &&
                 last_.generation == out.generation)
@@ -1110,8 +1111,14 @@ private:
         for (auto* stmt : {&stmt_state_, &stmt_lookup_, &stmt_pending_})
             if (*stmt) { sqlite3_finalize(*stmt); *stmt = nullptr; }
         if (db_) { sqlite3_close(db_); db_ = nullptr; }
-        if (gen_fd_ >= 0) { ::close(gen_fd_); gen_fd_ = -1; }
+        close_generation_locked();
         last_ = {};
+    }
+
+    void close_generation_locked()
+    {
+        if (gen_map_) { platform::unmap(gen_map_, sizeof(std::int64_t)); gen_map_ = nullptr; }
+        if (gen_fd_ >= 0) { ::close(gen_fd_); gen_fd_ = -1; }
     }
 
     template <class F> bool read_txn_locked(F work)
@@ -1130,7 +1137,7 @@ private:
             // Abandon inherited sqlite3 handle in forked child without closing it.
             db_ = nullptr;
             stmt_state_ = stmt_lookup_ = stmt_pending_ = nullptr;
-            if (gen_fd_ >= 0) { ::close(gen_fd_); gen_fd_ = -1; }
+            close_generation_locked();
             last_ = {};
         }
         pid_ = pid;
@@ -1160,21 +1167,28 @@ private:
             close_locked();  // no publication log here (yet): an older index or a foreign file
             return false;
         }
-        gen_fd_ = platform::open_file(utf8Path(utf8String(db_path_) + "-pub"), O_RDONLY);
         return true;
     }
 
     // The token last stamped into <index>-pub (0 before any), or kUnknownGeneration when the
-    // file is absent, unreadable, or was unlinked (an index reset) since it was opened.
+    // file is absent, not yet sized by a writer of this version, or was unlinked (an index
+    // reset) since it was mapped. A mapped load: no read call, nothing counted as file I/O.
     std::int64_t read_generation_locked()
     {
-        if (gen_fd_ < 0 || platform::unlinked(gen_fd_))
+        if (!gen_map_) {
+            close_generation_locked();
+            gen_fd_ = platform::open_file(utf8Path(utf8String(db_path_) + "-pub"), O_RDONLY);
+            platform::FileStat st{};
+            if (gen_fd_ < 0 || platform::fstat(gen_fd_, st) != 0 || st.size < 8 ||
+                !(gen_map_ = platform::map_read(gen_fd_, sizeof(std::int64_t)))) {
+                close_generation_locked();
+                return kUnknownGeneration;
+            }
+        }
+        if (platform::unlinked(gen_fd_))
             return kUnknownGeneration;
-        std::int64_t token = 0;
-        const auto n = platform::pread(gen_fd_, &token, sizeof token, 0);
-        if (n == 0)
-            return 0;
-        return n == static_cast<std::int64_t>(sizeof token) ? token : kUnknownGeneration;
+        auto* word = reinterpret_cast<std::int64_t*>(const_cast<std::uint8_t*>(gen_map_));
+        return std::atomic_ref<std::int64_t>(*word).load(std::memory_order_acquire);
     }
 
     State read_state_locked()
@@ -1198,6 +1212,7 @@ private:
     sqlite3* db_ = nullptr;
     platform::FileStat db_id_{};
     int gen_fd_ = -1;
+    const std::uint8_t* gen_map_ = nullptr;
     Snapshot last_;
     sqlite3_stmt* stmt_state_ = nullptr;
     sqlite3_stmt* stmt_lookup_ = nullptr;

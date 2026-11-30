@@ -48,9 +48,9 @@ void require(bool condition, const char* message)
     if (!condition) throw std::runtime_error(message);
 }
 
-// Holds a publication between its reserve and finalize steps: the pending row DiskCache's
-// reserve step records for a staged temporary (the same columns, written over a separate
-// connection as another process would). The real writer path is exercised end to end by the
+// Holds a publication between its reserve and finalize steps: the pending row and generation
+// stamp DiskCache's reserve step records for a staged temporary (the same columns, written over a
+// separate connection as another process would). The real writer path is exercised end to end by the
 // LD_PRELOAD barrier suites; this lets a single-process test pause at that exact point.
 void reserve_pending_row(const fs::path& db, const vcr::platform::FileStat& tmp_st,
                          const std::string& target, const std::string& tmp)
@@ -71,6 +71,11 @@ void reserve_pending_row(const fs::path& db, const vcr::platform::FileStat& tmp_
     sqlite3_finalize(st);
     sqlite3_close(conn);
     require(rc == SQLITE_DONE, "insert pending row");
+    // Like the reserve step, stamp a new publication generation after the commit.
+    std::fstream gen(db.string() + "-pub", std::ios::binary | std::ios::in | std::ios::out);
+    const auto token = static_cast<std::int64_t>(std::chrono::steady_clock::now().time_since_epoch().count() | 1);
+    gen.write(reinterpret_cast<const char*>(&token), sizeof token);
+    require(bool(gen), "stamp publication generation");
 }
 
 std::int64_t log_number(const fs::path& db, const char* sql)
