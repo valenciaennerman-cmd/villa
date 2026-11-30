@@ -1725,81 +1725,64 @@ private:
         DiskSourceInfo disk_source{};
     };
 
-    std::optional<std::filesystem::path> find_layer_sqlite_db(const LayerSpec& l) const
+    // Where a layer's cache publication log may live: the write budget's index when it covers
+    // the layer, else an index in the layer root or one of its ancestors, nearest first.
+    std::vector<std::filesystem::path> layer_db_candidates(const LayerSpec& l) const
     {
+        std::vector<std::filesystem::path> out;
         if (l.kind == "array" || l.root.empty())
-            return std::nullopt;
+            return out;
         if (spec_.disk_cache && spec_.disk_cache->contains_path(l.root))
-            return spec_.disk_cache->db_path();
+            out.push_back(spec_.disk_cache->db_path());
         std::error_code ec;
         std::filesystem::path cur = std::filesystem::weakly_canonical(utf8Path(l.root), ec);
         if (ec)
             cur = utf8Path(l.root);
         for (int depth = 0; depth < 12 && !cur.empty(); ++depth) {
-            const auto candidate = cur / ".vc_reader_cache.sqlite3";
-            if (std::filesystem::is_regular_file(candidate, ec) && !ec)
-                return candidate;
+            out.push_back(cur / ".vc_reader_cache.sqlite3");
             const auto parent = cur.parent_path();
             if (parent == cur)
                 break;
             cur = parent;
         }
+        return out;
+    }
+
+    std::optional<std::filesystem::path> find_layer_sqlite_db(const LayerSpec& l) const
+    {
+        for (auto& candidate : layer_db_candidates(l)) {
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+                return candidate;
+        }
         return std::nullopt;
     }
 
+    // A read's snapshot of every cache layer (snapshot_layer) and of the in-process caches.
     void init_read_session(ZarrStorage::ReadSession& session) const
     {
-        auto reg_snap = DiskProvenanceRegistry::instance().snapshot_for_read();
-        session.disk_start_seq = reg_snap.disk_start_seq;
-        session.disk_visibility.disk_start_seq = reg_snap.disk_start_seq;
-        session.disk_visibility.preexisting_inflight.clear();
-        for (const auto& [target_path, id] : reg_snap.active_inflight) {
-            platform::FileStat cur{};
-            if (platform::stat_path(utf8Path(target_path), cur) == 0 &&
-                cur.regular && cur.device == id.device && cur.inode == id.inode) {
-                session.disk_visibility.preexisting_inflight.push_back(cur);
-            }
-        }
-        session.disk_visibility.layers.clear();
-        if (!spec_.layers.empty()) {
-            session.disk_visibility.layers.reserve(spec_.layers.size());
-            for (std::size_t li = 0; li < spec_.layers.size(); ++li) {
-                const auto& l = spec_.layers[li];
-                if (l.kind == "array" || l.root.empty())
-                    continue;
-                std::shared_ptr<SqlitePubReader> reader;
-                {
-                    std::lock_guard lock(pub_readers_mutex_);
-                    if (li < layer_pub_readers_.size()) {
-                        if (!layer_pub_readers_[li]) {
-                            if (auto dbp = find_layer_sqlite_db(l))
-                                layer_pub_readers_[li] = std::make_shared<SqlitePubReader>(std::move(*dbp));
-                        }
-                        reader = layer_pub_readers_[li];
+        auto& vis = session.disk_visibility;
+        vis.preexisting_inflight.clear();
+        vis.pending_unseen.clear();
+        vis.layers.clear();
+        for (std::size_t li = 0; li < spec_.layers.size(); ++li) {
+            const auto& l = spec_.layers[li];
+            if (l.kind == "array" || l.root.empty())
+                continue;
+            std::shared_ptr<SqlitePubReader> reader;
+            {
+                std::lock_guard lock(pub_readers_mutex_);
+                if (li < layer_pub_readers_.size()) {
+                    if (!layer_pub_readers_[li]) {
+                        if (auto dbp = find_layer_sqlite_db(l))
+                            layer_pub_readers_[li] = std::make_shared<SqlitePubReader>(std::move(*dbp));
                     }
-                }
-                if (reader) {
-                    const auto st = reader->read_state();
-                    if (st.valid && st.epoch_id != 0) {
-                        DiskLayerSnapshot ls;
-                        ls.layer_root = l.root;
-                        ls.has_sqlite = true;
-                        ls.sqlite_epoch_id = st.epoch_id;
-                        ls.sqlite_start_seq = st.seq;
-                        ls.check_sqlite = [reader](const platform::FileStat& fst,
-                                                   std::uint64_t epoch, std::uint64_t start_seq,
-                                                   bool force_lookup,
-                                                   bool& out_evicted, bool& out_unchanged) {
-                            return reader->check_published_after(
-                                fst, epoch, start_seq, force_lookup, out_evicted, out_unchanged);
-                        };
-                        session.disk_visibility.layers.push_back(std::move(ls));
-                    }
+                    reader = layer_pub_readers_[li];
                 }
             }
+            snapshot_layer(l.root, reader, reader ? std::vector<std::filesystem::path>{} : layer_db_candidates(l), vis);
         }
-        session.start_realtime_ns = current_realtime_ns();
-        session.disk_visibility.start_realtime_ns = session.start_realtime_ns;
+        vis.start_realtime_ns = current_realtime_ns();
         session.map_start_seq = maps_.current_seq();
         session.wb_start_gen = writes_ ? writes_->current_generation() : 0;
         session.mem_start_seq = cache_ ? cache_->current_seq() : 0;
@@ -3554,25 +3537,18 @@ private:
         };
         const auto record_bytes = [&](const std::uint8_t* data, std::size_t size) {
             const std::string target = l.root + "/" + k;
-            DiskProvenanceRegistry::InflightRenameGuard rename_guard;
-            std::function<void(const platform::FileStat&)> before_ren = [&](const platform::FileStat& pre) {
-                rename_guard.arm(target, pre);
-            };
             std::function<void(const PublishInfo&)> after_pub;
             if (prov && prov->valid) {
                 const auto digest = hash_bytes_128(data, size);
                 after_pub = [&, digest](const PublishInfo& info) {
                     maps_.erase(target);
                     record_disk_provenance(l.root, target, info, prov->shard_path, k, false, prov, true, digest,
-                                           free_space_ok, &rename_guard);
+                                           free_space_ok);
                 };
             } else {
-                after_pub = [&](const PublishInfo&) {
-                    maps_.erase(target);
-                    rename_guard.disarm();
-                };
+                after_pub = [&](const PublishInfo&) { maps_.erase(target); };
             }
-            store_bytes(target, data, size, after_pub, before_ren);
+            store_bytes(target, data, size, after_pub);
         };
         try {
             if (l.kind == "vc3d-mirror") {
@@ -3590,14 +3566,15 @@ private:
         }
     }
 
+    // Through the cache's publication log when the write layer has one (every writable cache
+    // of an array zarr::open opens); a bare atomic write otherwise (computed arrays).
     void store_bytes(const std::string& path, const std::uint8_t* data, std::size_t size,
-                     const std::function<void(const PublishInfo&)>& after_publish = {},
-                     const std::function<void(const platform::FileStat&)>& before_rename = {})
+                     const std::function<void(const PublishInfo&)>& after_publish = {})
     {
         if (spec_.disk_cache)
-            spec_.disk_cache->write_published(path, data, size, false, after_publish, before_rename);
+            spec_.disk_cache->write_published(path, data, size, false, after_publish);
         else
-            atomic_write_published(path, data, size, after_publish, before_rename);
+            atomic_write_published(path, data, size, after_publish);
     }
 
     void store_missing(const std::string& k, const ProvenancePtr& prov = {})
@@ -3613,26 +3590,18 @@ private:
         const auto free_space_ok = [this](std::size_t bytes) -> bool {
             return !spec_.disk_cache || spec_.disk_cache->check_free_space(bytes);
         };
-        DiskProvenanceRegistry::InflightRenameGuard rename_guard;
-        std::function<void(const platform::FileStat&)> before_ren = [&](const platform::FileStat& pre) {
-            rename_guard.arm(path, pre);
-        };
         std::function<void(const PublishInfo&)> after_pub;
         if (prov && prov->valid) {
             after_pub = [&](const PublishInfo& info) {
                 record_disk_provenance(l.root, path, info, prov->shard_path, k, true, prov, false, {0, 0},
-                                       free_space_ok, &rename_guard);
-            };
-        } else {
-            after_pub = [&](const PublishInfo&) {
-                rename_guard.disarm();
+                                       free_space_ok);
             };
         }
         try {
             if (spec_.disk_cache && spec_.disk_cache->contains_path(path))
-                spec_.disk_cache->write_missing(path, after_pub, before_ren);
+                spec_.disk_cache->write_missing(path, after_pub);
             else
-                atomic_write_published(path, nullptr, 0, after_pub, before_ren);
+                atomic_write_published(path, nullptr, 0, after_pub);
         } catch (const std::exception& e) {
             write_failed(e.what());
         }

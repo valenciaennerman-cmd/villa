@@ -26,9 +26,9 @@ inline std::int64_t current_realtime_ns() noexcept
         std::chrono::system_clock::now().time_since_epoch()).count();
 }
 
-// Metadata captured atomically at file publication time (immediately after OS rename
-// and, for SQLite-backed DiskCaches, inside the same BEGIN IMMEDIATE..COMMIT transaction),
-// independent of when any subsequent provenance callback executes.
+// What a cache publication reports to its after-publish callback: the post-rename FileStat,
+// the time right after the rename, and the publication log's (epoch, sequence) of the cache
+// root (0 when published without a log, or when the log's finalize failed).
 struct PublishInfo {
     platform::FileStat stat{};
     std::int64_t rename_ns = 0;
@@ -36,10 +36,11 @@ struct PublishInfo {
     std::uint64_t pub_seq = 0;
 };
 
-// Cross-process SQLite publication snapshot for one cache layer, without exposing <sqlite3.h>.
-// `check_sqlite(st, epoch, start_seq, force_lookup, out_evicted_after, out_unchanged)`:
-//   returns std::optional<bool>(true/false) when SQLite conclusively classifies `st`,
-//   or std::nullopt when SQLite is unavailable / epoch changed / `st` not in pub_inodes.
+// One cache layer's publication log as a read's snapshot saw it, without exposing <sqlite3.h>.
+// has_sqlite: the log existed at the snapshot, at (sqlite_epoch_id, sqlite_start_seq).
+// check_sqlite(st, epoch, start_seq, force_lookup, out_evicted_after, out_unchanged): see
+// SqlitePubReader::check_published_after; also set when the log did not exist yet
+// (epoch 0: anything it records later was published after the snapshot).
 struct DiskLayerSnapshot {
     std::string layer_root;
     bool has_sqlite = false;
@@ -49,17 +50,35 @@ struct DiskLayerSnapshot {
                                       bool, bool&, bool&)> check_sqlite;
 };
 
-// Full read-start visibility snapshot across in-process and cross-process disk publications.
+// Which cache files a read may trust without verification: those visible when it started.
+// start_realtime_ns: the wall clock at the snapshot, only for files no log describes.
+// preexisting_inflight: files whose publication was pending at the snapshot but whose rename
+//   had already made them visible (pre-existing whatever their finalize does later).
+// pending_unseen: identities (device, inode) of publications pending at the snapshot whose
+//   files were not visible yet: if a read meets one, it was renamed after the snapshot.
 struct DiskVisibilitySnapshot {
-    std::uint64_t disk_start_seq = 0;
     std::int64_t start_realtime_ns = 0;
     std::vector<platform::FileStat> preexisting_inflight;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pending_unseen;
     std::vector<DiskLayerSnapshot> layers;
 
+    // Identity (device, inode, size): a rename never changes it, unlike a ctime.
     bool was_preexisting_inflight(const platform::FileStat& st) const noexcept
     {
+        if (st.inode == 0)
+            return false;
         for (const auto& cap : preexisting_inflight)
-            if (platform::same_file_stat(st, cap))
+            if (st.device == cap.device && st.inode == cap.inode && st.size == cap.size)
+                return true;
+        return false;
+    }
+
+    bool was_pending_unseen(const platform::FileStat& st) const noexcept
+    {
+        if (st.inode == 0)
+            return false;
+        for (const auto& [device, inode] : pending_unseen)
+            if (st.device == device && st.inode == inode)
                 return true;
         return false;
     }
@@ -117,13 +136,11 @@ public:
     }
     // Renames the temporary over `path`. `durable` first syncs the file to disk and, after
     // the rename, its directory, so the published file survives a crash; otherwise the OS
-    // writes back in its own time (chunk and cache writes). When `before_rename` is given,
-    // invokes it with the temporary file's pre-rename FileStat immediately before `replace_file`
-    // (while the temporary's `(device, inode)` is still unique and unpublished). When
-    // `published_stat` is given, fills it with the post-rename FileStat (including updated
-    // ctime) and returns true on success.
+    // writes back in its own time (chunk and cache writes). When `published_stat` is given,
+    // fills it with the published file's FileStat (post-rename ctime included) and returns
+    // whether that worked; `published_ns` receives the wall clock right after the rename.
+    // temporary_path() is empty once the rename happened, also when an error follows it.
     bool publish(bool durable = false, platform::FileStat* published_stat = nullptr,
-                 const std::function<void(const platform::FileStat&)>& before_rename = {},
                  std::int64_t* published_ns = nullptr)
     {
         if (durable && platform::fsync(fd_)) throw std::system_error(errno, std::generic_category(), "fsync " + tmp_);
@@ -132,9 +149,7 @@ public:
         bool stat_ok = false;
 #ifdef _WIN32
         platform::FileStat pre_stat{};
-        const bool have_pre = (before_rename || published_stat) && platform::fstat(fd, pre_stat) == 0;
-        if (before_rename && have_pre)
-            before_rename(pre_stat);
+        const bool have_pre = published_stat && platform::fstat(fd, pre_stat) == 0;
         if (::close(fd)) throw std::system_error(errno, std::generic_category(), "close " + tmp_);
         platform::replace_file(utf8Path(tmp_), utf8Path(path_), durable);
         if (published_ns)
@@ -154,11 +169,6 @@ public:
             }
         }
 #else
-        if (before_rename) {
-            platform::FileStat pre_stat{};
-            if (platform::fstat(fd, pre_stat) == 0)
-                before_rename(pre_stat);
-        }
         try {
             platform::replace_file(utf8Path(tmp_), utf8Path(path_), durable);
         } catch (...) {
@@ -184,25 +194,24 @@ private:
 };
 
 inline void atomic_write(const std::string& path, const std::uint8_t* data, std::size_t n,
-                         const std::function<void(const platform::FileStat&)>& after_publish = {},
-                         const std::function<void(const platform::FileStat&)>& before_rename = {})
+                         const std::function<void(const platform::FileStat&)>& after_publish = {})
 {
     AtomicFile file(path);
     file.write(data, n);
     platform::FileStat st;
-    if (file.publish(false, after_publish ? &st : nullptr, before_rename) && after_publish)
+    if (file.publish(false, after_publish ? &st : nullptr) && after_publish)
         after_publish(st);
 }
 
+// An atomic write outside any cache publication log (pub_epoch_id 0).
 inline void atomic_write_published(const std::string& path, const std::uint8_t* data, std::size_t n,
-                                   const std::function<void(const PublishInfo&)>& after_publish = {},
-                                   const std::function<void(const platform::FileStat&)>& before_rename = {})
+                                   const std::function<void(const PublishInfo&)>& after_publish = {})
 {
     AtomicFile file(path);
     if (n > 0 && data)
         file.write(data, n);
     PublishInfo info{};
-    if (file.publish(false, after_publish ? &info.stat : nullptr, before_rename, &info.rename_ns) && after_publish)
+    if (file.publish(false, after_publish ? &info.stat : nullptr, &info.rename_ns) && after_publish)
         after_publish(info);
 }
 

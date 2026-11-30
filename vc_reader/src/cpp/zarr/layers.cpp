@@ -676,13 +676,12 @@ Layers openLayers(const std::vector<std::string>& cacheDirs, const std::string& 
     }
     if (!options.writable)
         return out;
-    // Keep writing the selected VC3D format when a byte limit is configured.
-    // Its budget spans the volume directories under the same cache root.
+    // Every writer publishes through its cache root's index (budget and publication log), with
+    // or without a byte limit: readers of the same cache, in any process, tell from that log
+    // which chunks became visible after their read began. A VC3D budget spans the volume
+    // directories under the same cache root.
     if (!out.layers.empty() && out.layers.front().kind.starts_with("vc3d-")) {
-        const auto root=utf8Path(out.layers.front().root).parent_path().parent_path();
-        std::error_code ec;
-        if (options.maxBytes || fs::is_regular_file(root / ".vc_reader_cache.sqlite3",ec))
-            out.layers.front().budgetRoot=utf8String(root);
+        out.layers.front().budgetRoot = utf8String(utf8Path(out.layers.front().root).parent_path().parent_path());
         out.writer=0;
         return out;
     }
@@ -728,12 +727,16 @@ Layers openLayers(const std::vector<std::string>& cacheDirs, const std::string& 
         return out;
     }
     if (!out.layers.empty()) {
+        for (const auto& root : roots)
+            if (utf8String(decodedCachePath(root, url)) == out.layers.front().root)
+                out.layers.front().budgetRoot = utf8String(root);
         out.writer = 0;
         return out;
     }
     if (roots.empty())
         return out;
     if (auto layer = decodedLayer(decodedCachePath(roots.front(), url), source, url, true, policy, options.compress)) {
+        layer->budgetRoot = utf8String(roots.front());
         out.layers.push_back(std::move(*layer));
         out.writer = 0;
     }

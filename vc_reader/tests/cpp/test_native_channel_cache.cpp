@@ -48,6 +48,52 @@ void require(bool condition, const char* message)
     if (!condition) throw std::runtime_error(message);
 }
 
+// Holds a publication between its reserve and finalize steps: the pending row DiskCache's
+// reserve step records for a staged temporary (the same columns, written over a separate
+// connection as another process would). The real writer path is exercised end to end by the
+// LD_PRELOAD barrier suites; this lets a single-process test pause at that exact point.
+void reserve_pending_row(const fs::path& db, const vcr::platform::FileStat& tmp_st,
+                         const std::string& target, const std::string& tmp)
+{
+    sqlite3* conn = nullptr;
+    require(sqlite3_open_v2(db.string().c_str(), &conn, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "open log");
+    sqlite3_busy_timeout(conn, 10000);
+    sqlite3_stmt* st = nullptr;
+    require(sqlite3_prepare_v2(conn,
+        "INSERT OR REPLACE INTO pub_inodes(device,inode,size,mtime_s,mtime_ns,ctime_s,ctime_ns,pub_seq,target,tmp,token) "
+        "VALUES(?,?,?,0,0,0,0,0,?,?,7)", -1, &st, nullptr) == SQLITE_OK, "prepare pending row");
+    sqlite3_bind_int64(st, 1, static_cast<std::int64_t>(tmp_st.device));
+    sqlite3_bind_int64(st, 2, static_cast<std::int64_t>(tmp_st.inode));
+    sqlite3_bind_int64(st, 3, tmp_st.size);
+    sqlite3_bind_text(st, 4, target.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st, 5, tmp.c_str(), -1, SQLITE_TRANSIENT);
+    const int rc = sqlite3_step(st);
+    sqlite3_finalize(st);
+    sqlite3_close(conn);
+    require(rc == SQLITE_DONE, "insert pending row");
+}
+
+std::int64_t log_number(const fs::path& db, const char* sql)
+{
+    sqlite3* conn = nullptr;
+    require(sqlite3_open_v2(db.string().c_str(), &conn, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK, "open log");
+    sqlite3_stmt* st = nullptr;
+    require(sqlite3_prepare_v2(conn, sql, -1, &st, nullptr) == SQLITE_OK, "prepare log query");
+    const std::int64_t v = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int64(st, 0) : -1;
+    sqlite3_finalize(st);
+    sqlite3_close(conn);
+    return v;
+}
+
+// A read's snapshot of one cache layer, exactly as Array::init_read_session takes it.
+vcr::DiskVisibilitySnapshot read_snapshot(const fs::path& layer, const fs::path& db)
+{
+    vcr::DiskVisibilitySnapshot snap;
+    vcr::snapshot_layer(layer.string(), std::make_shared<vcr::SqlitePubReader>(db), {}, snap);
+    snap.start_realtime_ns = vcr::current_realtime_ns();
+    return snap;
+}
+
 struct Fixture {
     fs::path root;
     vcr::ArraySpec spec;
@@ -629,59 +675,62 @@ int main()
             }
 
             // Phase 7 native regressions (B12, B14, B15, B16, B17):
-            // 1) B12: InflightRenameGuard tracks temp-file (device, inode) without poisoning competing writers.
+            // 1) B12: a publication pending at the snapshot and renamed after it is post-snapshot from
+            //    its rename on, through finalize and recovery, without touching a competing file already
+            //    at the target (pre-existing).
             {
-                const auto b12_dir = root / "b12-visibility";
+                const auto b12_root = root / "b12-visibility";
+                const auto b12_dir = b12_root / "arr";
                 fs::create_directories(b12_dir);
+                vcr::DiskCache dc(b12_root.string(), -1);
                 const std::string sp = "http://127.0.0.1:9/arr/c/0/0/0";
                 auto prov_a = make_prov(sp, "\"A\"", 1024);
                 auto prov_b = make_prov(sp, "\"B\"", 1024);
 
-                // Competing writer publishes destination file BEFORE snapshot.
+                // Competing writer publishes the destination before the snapshot.
                 const auto dest = b12_dir / "0.0.2";
                 vcr::platform::FileStat dest_st{};
-                vcr::atomic_write(dest.string(), reinterpret_cast<const std::uint8_t*>("AAAA"), 4,
-                                  [&](const vcr::platform::FileStat& st) { dest_st = st; });
+                dc.write(dest.string(), reinterpret_cast<const std::uint8_t*>("AAAA"), 4, false,
+                         [&](const vcr::platform::FileStat& st) { dest_st = st; });
                 const auto digest_a = vcr::hash_bytes_128(reinterpret_cast<const std::uint8_t*>("AAAA"), 4);
                 vcr::record_disk_provenance(b12_dir.string(), dest_st, sp, "0.0.2", false, prov_a, true, digest_a);
 
-                // Snapshot after competing writer published destination.
-                const auto snap_seq = vcr::DiskProvenanceRegistry::instance().current_publish_seq();
-                const auto snap_ns = vcr::current_realtime_ns();
-
-                // Original writer stages a separate temp file and arms InflightRenameGuard before rename.
+                // Another writer has reserved its publication (staged temporary) but not renamed it yet.
                 vcr::AtomicFile staged(dest.string());
                 staged.write(reinterpret_cast<const std::uint8_t*>("BBBB"), 4);
                 vcr::platform::FileStat staged_st{};
                 require(vcr::platform::fstat(staged.fd(), staged_st) == 0 && staged_st.inode != 0,
                         "staged temp file fstat");
                 require(staged_st.inode != dest_st.inode, "temp file and destination must have distinct inodes");
+                reserve_pending_row(dc.db_path(), staged_st, dest.string(), staged.temporary_path());
 
-                vcr::DiskProvenanceRegistry::InflightRenameGuard guard;
-                guard.arm(staged_st);
+                const auto snap = read_snapshot(b12_dir, dc.db_path());
+                require(snap.pending_unseen.size() == 1 && snap.preexisting_inflight.empty(),
+                        "pending publication not yet at its target at the snapshot");
+                require(!vcr::disk_entry_published_after(b12_dir.string(), dest_st, sp, "0.0.2", false, snap),
+                        "a pending competing writer must not make the pre-existing file post-snapshot");
+                require(vcr::disk_entry_published_after(b12_dir.string(), staged_st, sp, "0.0.2", false, snap),
+                        "the pending identity is post-snapshot as soon as it is visible");
 
-                // Competing destination file MUST remain pre-existing while original writer is paused before rename!
-                require(!vcr::disk_entry_published_after(b12_dir.string(), dest_st, sp, "0.0.2", false, snap_seq, snap_ns),
-                        "paused pre-rename writer must not mark competing pre-existing file as post-snapshot");
-
-                // The staged inode itself IS classified as post-snapshot as soon as visible (even before L1 commit).
-                require(vcr::disk_entry_published_after(b12_dir.string(), staged_st, sp, "0.0.2", false, snap_seq, snap_ns),
-                        "in-flight renamed inode must be classified as post-snapshot");
-
-                // Publish staged file and atomically commit L1 + disarm guard.
                 vcr::platform::FileStat pub_st{};
                 require(staged.publish(false, &pub_st), "staged publish");
+                require(vcr::disk_entry_published_after(b12_dir.string(), pub_st, sp, "0.0.2", false, snap),
+                        "renamed after the snapshot, before finalize: post-snapshot");
+                // Recovery (any DiskCache opening this root) finalizes it: still after the snapshot.
+                { vcr::DiskCache recovered(b12_root.string(), -1); }
+                require(log_number(dc.db_path(), "SELECT COUNT(*) FROM pub_inodes WHERE pub_seq=0") == 0,
+                        "recovery finalized the pending row whose file is at its target");
+                require(vcr::disk_entry_published_after(b12_dir.string(), pub_st, sp, "0.0.2", false, snap),
+                        "finalized after the snapshot: post-snapshot");
+                const auto later = read_snapshot(b12_dir, dc.db_path());
+                require(!vcr::disk_entry_published_after(b12_dir.string(), pub_st, sp, "0.0.2", false, later),
+                        "a later snapshot sees the finalized file as pre-existing");
                 const auto digest_b = vcr::hash_bytes_128(reinterpret_cast<const std::uint8_t*>("BBBB"), 4);
-                vcr::record_disk_provenance(b12_dir.string(), pub_st, sp, "0.0.2", false, prov_b, true, digest_b, {}, &guard);
-
-                // Post-snapshot published file remains classified as post-snapshot with rev B provenance.
-                require(vcr::disk_entry_published_after(b12_dir.string(), pub_st, sp, "0.0.2", false, snap_seq, snap_ns),
-                        "post-snapshot published file must be classified as published_after");
+                vcr::record_disk_provenance(b12_dir.string(), pub_st, sp, "0.0.2", false, prov_b, true, digest_b);
                 auto got = vcr::lookup_disk_provenance(b12_dir.string(), pub_st, sp, "0.0.2", false, &digest_b);
                 require(got && got->etag == "\"B\"", "post-snapshot file must resolve to rev B provenance");
 
-                // 1b) B12 L2 bucket eviction watermark: evicting post-snapshot entries must keep
-                //     evicted_max_published_ns > snap_ns so disk_entry_published_after fails closed.
+                // 1b) L2 bucket cap keeps its eviction watermark (format compatibility).
                 const auto b12_evict_dir = root / "b12-evict";
                 fs::create_directories(b12_evict_dir);
                 const auto evict_sid = vcr::persisted_shard_id(sp);
@@ -700,15 +749,12 @@ int main()
                         same_bucket_keys.push_back(std::move(ck));
                 }
                 const std::int64_t ev_snap_ns = 1'000'000'000LL;
-                const std::uint64_t ev_snap_seq = vcr::DiskProvenanceRegistry::instance().current_publish_seq();
                 vcr::platform::FileStat first_ev_st{};
                 for (std::size_t i = 0; i < same_bucket_keys.size(); ++i) {
                     vcr::platform::FileStat est{};
                     est.device = 77;
                     est.inode = 900000 + i;
                     est.size = 4;
-                    // Coarse-jiffy file timestamp (5 ms before ev_snap_ns) so ctime alone says pre-existing
-                    // and ONLY the L2 eviction watermark proves post-snapshot!
                     est.modified = {0, 995'000'000};
                     est.changed = {0, 995'000'000};
                     if (i == 0) first_ev_st = est;
@@ -721,9 +767,6 @@ int main()
                 require(!ev_meta.provenance, "oldest entry beyond 128-entry bucket cap must be evicted");
                 require(ev_meta.bucket_evicted_max_published_ns > ev_snap_ns,
                         "L2 bucket must persist evicted_max_published_ns watermark");
-                require(vcr::disk_entry_published_after(
-                            b12_evict_dir.string(), first_ev_st, sp, same_bucket_keys[0], false, ev_snap_seq, ev_snap_ns),
-                        "evicted post-snapshot L2 entry must still classify as published_after");
             }
 
             // 2) B14: SHA-256 shard identity, zero query token persistence, V1/V2 invalidation, redactLocation.
@@ -1004,9 +1047,9 @@ int main()
             }
 
             // Phase 8 native deterministic barrier regressions (B18-A, B18-B, B19):
-            // P8-1) B18-A: File ALREADY visible after rename with armed InflightRenameGuard and pending
-            //       provenance remains pre-existing (0 HTTP reqs under HTTP 403) in slab & mmap modes,
-            //       including when delayed callback runs after snapshot, while pre-rename stays post-snapshot.
+            // P8-1) B18-A: a file whose rename happened before the read began stays pre-existing (0 HTTP
+            //       requests under HTTP 403) in slab & mmap modes while its finalize is still pending,
+            //       and after it commits; a publication renamed after the snapshot stays post-snapshot.
             {
                 const auto p8a_root = root / "p8-b18a";
                 const auto p8a_layer = p8a_root / "arr";
@@ -1029,30 +1072,19 @@ int main()
                         vcr::record_disk_provenance(p8a_layer.string(), c0_path, info, sp, "0/0/0/0", false, prov_a, true, dg);
                     });
 
-                // Publish chunk 0/0/0/3 = 14 via DiskCache, arming InflightRenameGuard and pausing
-                // deterministically AFTER rename + COMMIT while provenance is STILL pending!
+                // Chunk 0/0/0/3 = 14 reserved and renamed, its finalize (and provenance) still pending.
                 const std::array<std::uint8_t, 4> c3_bytes{14, 14, 14, 14};
                 const auto c3_path = (p8a_layer / "0/0/0/3").string();
-                std::promise<void> post_rename_reached, release_callback;
-                vcr::PublishInfo c3_info{};
-                auto writer_fut = std::async(std::launch::async, [&] {
-                    vcr::DiskProvenanceRegistry::InflightRenameGuard guard;
-                    dc.write_published(
-                        c3_path, c3_bytes.data(), c3_bytes.size(), false,
-                        [&](const vcr::PublishInfo& info) {
-                            c3_info = info;
-                            post_rename_reached.set_value();
-                            release_callback.get_future().wait();
-                            const auto dg = vcr::hash_bytes_128(c3_bytes.data(), c3_bytes.size());
-                            vcr::record_disk_provenance(p8a_layer.string(), c3_path, info, sp, "0/0/0/3", false, prov_a, true, dg, {}, &guard);
-                        },
-                        [&](const vcr::platform::FileStat& pre) {
-                            guard.arm(c3_path, pre);
-                        });
-                });
-                post_rename_reached.get_future().wait();
+                vcr::platform::FileStat c3_st{};
+                {
+                    vcr::AtomicFile staged(c3_path);
+                    staged.write(c3_bytes.data(), c3_bytes.size());
+                    vcr::platform::FileStat pre{};
+                    require(vcr::platform::fstat(staged.fd(), pre) == 0, "staged fstat");
+                    reserve_pending_row(dc.db_path(), pre, c3_path, staged.temporary_path());
+                    require(staged.publish(false, &c3_st), "staged publish");
+                }
 
-                // Deny ALL shard HTTP requests (HTTP 403) and test BOTH slab and mmap with memory_cache=nullptr!
                 std::atomic<int> denied_reqs{0};
                 srv.before_range = [&](const std::string&, const std::string&) {
                     ++denied_reqs;
@@ -1076,81 +1108,45 @@ int main()
                     spec.read_mode = mode;
                     spec.threads = 1;
                     spec.layers.push_back(vcr::LayerSpec{"decoded", p8a_layer.string(), "", "", false});
-                    spec.write_layer = 0;
-                    spec.disk_cache = std::make_shared<vcr::DiskCache>(p8a_root.string(), 64LL << 20);
-                    vcr::Array reader(spec, nullptr);
+                    vcr::Array reader(spec, nullptr);  // finds the layer's log; opens no DiskCache
                     std::uint8_t out0[4]{}, out3[4]{};
                     reader.read_many({{0, 0, 0, 0}, {0, 0, 0, 12}}, {{1, 1, 1, 4}, {1, 1, 1, 4}}, {out0, out3});
-                    require(out0[0] == 11 && out3[0] == 14, "B18-A reader must return [11, 14] while provenance is pending");
+                    require(out0[0] == 11 && out3[0] == 14, "B18-A reader must return [11, 14] while finalize is pending");
                     require(denied_reqs.load() == 0, "B18-A must make zero remote requests under HTTP 403");
                 }
+                // Snapshot taken while pending, finalize (recovery) commits before the file is opened.
+                const auto snap_before_cb = read_snapshot(p8a_layer, dc.db_path());
+                require(snap_before_cb.preexisting_inflight.size() == 1, "renamed pending file seen at the snapshot");
+                { vcr::DiskCache recovered(p8a_root.string(), -1); }
+                require(!vcr::disk_entry_published_after(p8a_layer.string(), c3_st, sp, "0/0/0/3", false, snap_before_cb),
+                        "B18-A already-visible file must stay pre-existing after its delayed finalize");
 
-                // Also verify B18-A when snapshot is taken while guard is armed, then callback commits BEFORE open:
-                vcr::DiskVisibilitySnapshot snap_before_cb;
-                {
-                    auto reg_snap = vcr::DiskProvenanceRegistry::instance().snapshot_for_read();
-                    snap_before_cb.disk_start_seq = reg_snap.disk_start_seq;
-                    for (const auto& [tp, id] : reg_snap.active_inflight) {
-                        vcr::platform::FileStat cur{};
-                        if (vcr::platform::stat_path(vcr::utf8Path(tp), cur) == 0 &&
-                            cur.regular && cur.device == id.device && cur.inode == id.inode)
-                            snap_before_cb.preexisting_inflight.push_back(cur);
-                    }
-                    snap_before_cb.start_realtime_ns = vcr::current_realtime_ns();
-                }
-                release_callback.set_value();
-                writer_fut.get();
-                require(!vcr::disk_entry_published_after(p8a_layer.string(), c3_info.stat, sp, "0/0/0/3", false, snap_before_cb),
-                        "B18-A already-visible file must stay pre-existing even after delayed L1 commit");
-
-                // Contrast with B12: staged file NOT YET renamed at snapshot must classify as post-snapshot!
+                // Contrast with B12: staged file NOT YET renamed at the snapshot is post-snapshot.
                 const auto c2_path = (p8a_layer / "0/0/0/2").string();
                 const std::array<std::uint8_t, 4> c2_bytes{13, 13, 13, 13};
                 vcr::AtomicFile staged(c2_path);
                 staged.write(c2_bytes.data(), c2_bytes.size());
                 vcr::platform::FileStat pre_st{};
                 require(vcr::platform::fstat(staged.fd(), pre_st) == 0, "staged fstat");
-                vcr::DiskProvenanceRegistry::InflightRenameGuard pre_guard;
-                pre_guard.arm(c2_path, pre_st);
-
-                vcr::DiskVisibilitySnapshot snap_pre_rename;
-                {
-                    auto reg_snap = vcr::DiskProvenanceRegistry::instance().snapshot_for_read();
-                    snap_pre_rename.disk_start_seq = reg_snap.disk_start_seq;
-                    for (const auto& [tp, id] : reg_snap.active_inflight) {
-                        vcr::platform::FileStat cur{};
-                        if (vcr::platform::stat_path(vcr::utf8Path(tp), cur) == 0 &&
-                            cur.regular && cur.device == id.device && cur.inode == id.inode)
-                            snap_pre_rename.preexisting_inflight.push_back(cur);
-                    }
-                    snap_pre_rename.start_realtime_ns = vcr::current_realtime_ns();
-                }
+                reserve_pending_row(dc.db_path(), pre_st, c2_path, staged.temporary_path());
+                const auto snap_pre_rename = read_snapshot(p8a_layer, dc.db_path());
                 vcr::PublishInfo c2_pub{};
-                require(staged.publish(false, &c2_pub.stat, {}, &c2_pub.rename_ns), "staged publish");
+                require(staged.publish(false, &c2_pub.stat, &c2_pub.rename_ns), "staged publish");
                 require(vcr::disk_entry_published_after(p8a_layer.string(), c2_pub.stat, sp, "0/0/0/2", false, snap_pre_rename),
-                        "B12 file renamed AFTER snapshot must still classify as post-snapshot while guard armed");
-                const auto dg2 = vcr::hash_bytes_128(c2_bytes.data(), c2_bytes.size());
-                vcr::record_disk_provenance(p8a_layer.string(), c2_path, c2_pub, sp, "0/0/0/2", false, prov_a, true, dg2, {}, &pre_guard);
+                        "B12 file renamed AFTER the snapshot is post-snapshot while finalize is pending");
+                { vcr::DiskCache recovered(p8a_root.string(), -1); }
                 require(vcr::disk_entry_published_after(p8a_layer.string(), c2_pub.stat, sp, "0/0/0/2", false, snap_pre_rename),
-                        "B12 file renamed AFTER snapshot must stay post-snapshot after L1 commit");
+                        "B12 file renamed AFTER the snapshot stays post-snapshot after finalize");
 
-                // B18-A for missing markers: marker visible on disk while guard armed must be pre-existing!
+                // B18-A for missing markers: marker visible while its finalize is pending is pre-existing.
                 const auto m1_path = (p8a_layer / "0/0/0/1.missing").string();
-                std::promise<void> m_reached, m_release;
-                auto m_fut = std::async(std::launch::async, [&] {
-                    vcr::DiskProvenanceRegistry::InflightRenameGuard mguard;
-                    dc.write_missing(
-                        m1_path,
-                        [&](const vcr::PublishInfo& info) {
-                            m_reached.set_value();
-                            m_release.get_future().wait();
-                            vcr::record_disk_provenance(p8a_layer.string(), m1_path, info, sp, "0/0/0/1", true, prov_a, false, {0, 0}, {}, &mguard);
-                        },
-                        [&](const vcr::platform::FileStat& pre) {
-                            mguard.arm(m1_path, pre);
-                        });
-                });
-                m_reached.get_future().wait();
+                {
+                    vcr::AtomicFile mstaged(m1_path);
+                    vcr::platform::FileStat pre{};
+                    require(vcr::platform::fstat(mstaged.fd(), pre) == 0, "staged marker fstat");
+                    reserve_pending_row(dc.db_path(), pre, m1_path, mstaged.temporary_path());
+                    require(mstaged.publish(false, &pre), "staged marker publish");
+                }
                 {
                     vcr::ArraySpec spec;
                     spec.shape = {1, 1, 1, 16};
@@ -1175,8 +1171,6 @@ int main()
                     require(out0[0] == 11 && out1[0] == 253, "B18-A visible missing marker must return fill without HTTP");
                     require(denied_reqs.load() == 0, "B18-A visible missing marker must issue zero remote requests");
                 }
-                m_release.set_value();
-                m_fut.get();
             }
 
             // P8-2) B18-B: SQLite monotonic publication log across independent handles/processes,
@@ -1212,7 +1206,6 @@ int main()
                 const auto snap_state = ro_pub->read_state();
                 require(snap_state.valid && snap_state.seq == info2.pub_seq, "SqlitePubReader sees committed pub_seq");
                 vcr::DiskVisibilitySnapshot snap;
-                snap.disk_start_seq = vcr::DiskProvenanceRegistry::instance().current_publish_seq();
                 snap.start_realtime_ns = vcr::current_realtime_ns();
                 vcr::DiskLayerSnapshot lsnap;
                 lsnap.layer_root = p8b_layer.string();
@@ -1395,14 +1388,12 @@ int main()
                         for (int it = 0; it < 12; ++it) {
                             std::array<std::uint8_t, 4> buf{static_cast<std::uint8_t>(w), static_cast<std::uint8_t>(it), 7, 9};
                             const auto dg = vcr::hash_bytes_128(buf.data(), buf.size());
-                            vcr::DiskProvenanceRegistry::InflightRenameGuard g;
                             dc_local.write_published(
                                 target_stress, buf.data(), buf.size(), false,
                                 [&](const vcr::PublishInfo& info) {
                                     vcr::record_disk_provenance(p8c_layer.string(), target_stress, info, sp, "0/0/0/5",
-                                                                false, p_w, true, dg, {}, &g);
-                                },
-                                [&](const vcr::platform::FileStat& pre) { g.arm(target_stress, pre); });
+                                                                false, p_w, true, dg);
+                                });
                         }
                     });
                 }
@@ -1437,6 +1428,105 @@ int main()
                 const std::string expected_etag = "\"W" + std::to_string(surv_raw[0]) + "\"";
                 require(surv_prov && surv_prov->valid && surv_prov->etag == expected_etag,
                         "B19 stress: final surviving file on disk must have exact matching L2 provenance");
+            }
+
+            // P8.1) Publication log: reserved targets survive eviction, abandoned temporaries are
+            //       recovered, identity-less records are keyed by content, every log change stamps
+            //       a new generation, and a snapshot is reused only while the generation holds.
+            {
+                const auto p81_root = root / "p81-log";
+                const auto p81_layer = p81_root / "arr";
+                fs::create_directories(p81_layer);
+                const std::array<std::uint8_t, 4> four{1, 2, 3, 4};
+                const auto c0 = (p81_layer / "0").string(), c1 = (p81_layer / "1").string(), c3 = (p81_layer / "3").string();
+                const auto gen_path = p81_root / ".vc_reader_cache.sqlite3-pub";
+                const auto read_gen = [&] {
+                    std::ifstream in(gen_path, std::ios::binary);
+                    std::string raw((std::istreambuf_iterator<char>(in)), {});
+                    return raw;
+                };
+                {
+                    vcr::DiskCache dc(p81_root.string(), 8);
+                    const auto g0 = read_gen();
+                    dc.write(c0, four.data(), four.size());
+                    const auto g1 = read_gen();
+                    require(g1.size() == 8 && g1 != g0, "a publication stamps a new generation");
+                    dc.write(c1, four.data(), four.size());
+                    require(read_gen() != g1, "every publication stamps a new generation");
+
+                    // A writer re-publishing chunk 0 has reserved it (pending row on target c0).
+                    vcr::AtomicFile staged(c0);
+                    staged.write(four.data(), four.size());
+                    vcr::platform::FileStat pre{};
+                    require(vcr::platform::fstat(staged.fd(), pre) == 0, "staged fstat");
+                    reserve_pending_row(dc.db_path(), pre, c0, staged.temporary_path());
+                    dc.write(c3, four.data(), four.size());  // needs 4 bytes: the oldest, c0, is reserved
+                    require(fs::exists(c0) && !fs::exists(c1) && fs::exists(c3),
+                            "eviction skips a reserved target and evicts the next oldest");
+                    require(dc.total_bytes() == 8, "budget stays within its limit");
+                }
+
+                // Abandoned temporary (writer died before its rename): kept while young, removed and
+                // its row finalized once older than a day.
+                {
+                    const auto c5 = (p81_layer / "5").string();
+                    const auto tmp = c5 + ".tmp.1.2";
+                    { std::ofstream(tmp, std::ios::binary) << "dead"; }
+                    vcr::platform::FileStat tst{};
+                    require(vcr::platform::stat_path(vcr::utf8Path(tmp), tst) == 0, "temp stat");
+                    reserve_pending_row(p81_root / ".vc_reader_cache.sqlite3", tst, c5, tmp);
+                    const auto pending = [&] {
+                        return log_number(p81_root / ".vc_reader_cache.sqlite3",
+                                          "SELECT COUNT(*) FROM pub_inodes WHERE pub_seq=0");
+                    };
+                    const auto c5_pending = [&] {
+                        return log_number(p81_root / ".vc_reader_cache.sqlite3",
+                                          "SELECT COUNT(*) FROM pub_inodes WHERE pub_seq=0 AND target LIKE '%/arr/5'");
+                    };
+                    { vcr::DiskCache reopened(p81_root.string(), -1); }
+                    require(c5_pending() == 1 && fs::exists(tmp), "a young temporary may belong to a live writer");
+                    fs::last_write_time(tmp, fs::file_time_type::clock::now() - std::chrono::hours(48));
+                    { vcr::DiskCache reopened(p81_root.string(), -1); }
+                    require(!fs::exists(tmp), "an abandoned temporary is removed by recovery");
+                    require(pending() == 0, "recovery finalizes every pending row it can end");
+                }
+
+                // Snapshot reuse: an unchanged generation reuses the last snapshot; a change rereads.
+                {
+                    auto reader = std::make_shared<vcr::SqlitePubReader>(p81_root / ".vc_reader_cache.sqlite3");
+                    const auto s1 = reader->snapshot();
+                    const auto s2 = reader->snapshot();
+                    require(s1.state.valid && s1.generation == s2.generation && s1.state.seq == s2.state.seq,
+                            "unchanged generation: same snapshot");
+                    vcr::DiskCache dc(p81_root.string(), -1);
+                    dc.write_missing((p81_layer / "7.missing").string());
+                    const auto s3 = reader->snapshot();
+                    require(s3.generation != s1.generation && s3.state.seq == s1.state.seq + 1,
+                            "a publication after the snapshot changes generation and sequence");
+                }
+
+                // Identity-less files (inode 0): delayed records of other bytes never replace the
+                // record of the bytes a reader hashes, in L1 or L2, whatever the callback order.
+                {
+                    const std::string sp = "http://127.0.0.1:9/p81/c/0";
+                    vcr::platform::FileStat st0{};
+                    st0.regular = true;
+                    st0.size = 4;
+                    st0.modified = {1700000000, 0};
+                    st0.changed = {1700000000, 0};
+                    const vcr::ContentDigest da{1, 2}, db{3, 4};
+                    auto pa = make_prov(sp, "\"revA\"", 64), pb = make_prov(sp, "\"revB\"", 64);
+                    const auto dir0 = p81_root / "inode0";
+                    fs::create_directories(dir0);
+                    vcr::record_disk_provenance(dir0.string(), st0, sp, "0", false, pb, true, db);
+                    vcr::record_disk_provenance(dir0.string(), st0, sp, "0", false, pa, true, da);  // delayed
+                    auto l1 = vcr::DiskProvenanceRegistry::instance().lookup(st0, sp, "0", false, &db);
+                    auto l2 = vcr::DiskProvenanceStore::lookup(dir0.string(), st0, sp, "0", false, &db);
+                    require(l1 && l1->etag == "\"revB\"" && l2 && l2->etag == "\"revB\"",
+                            "inode-0 record of B's bytes survives A's delayed record");
+                    auto l2a = vcr::DiskProvenanceStore::lookup(dir0.string(), st0, sp, "0", false, &da);
+                    require(l2a && l2a->etag == "\"revA\"", "A's record matches only A's bytes");
+                }
             }
         }
 #endif

@@ -353,10 +353,19 @@ OpenedArray openArray(const std::string& input, const OpenOptions& options, Arra
                                    : remote ? 32 : std::min<std::size_t>(16, std::max(4u, std::thread::hardware_concurrency()));
     if (out.writer >= 0 && !out.layers[out.writer].budgetRoot.empty()) {
         const auto& writer=out.layers[out.writer];
-        spec.disk_cache = diskBudget(writer.budgetRoot, options.cacheMaxBytes);
-        if (options.cacheMinFreeBytes)
+        try {
+            spec.disk_cache = diskBudget(writer.budgetRoot, options.cacheMaxBytes);
+        } catch (const std::exception&) {
+            // A configured limit needs its index. Without one, a cache root whose index cannot
+            // be opened (a read-only root) is read, not written: chunks written there outside
+            // the publication log could not be told apart from pre-existing ones.
+            if (options.cacheMaxBytes)
+                throw;
+            spec.write_layer = out.writer = -1;
+        }
+        if (spec.disk_cache && options.cacheMinFreeBytes)
             spec.disk_cache->set_min_free_bytes(*options.cacheMinFreeBytes);
-        if (writer.kind.starts_with("vc3d-"))
+        if (spec.disk_cache && writer.kind.starts_with("vc3d-"))
             spec.disk_cache->adopt_chunks(writer.budgetRoot);
     }
     out.array = std::make_unique<Array>(std::move(spec), options.memoryCache);

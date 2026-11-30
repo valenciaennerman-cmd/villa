@@ -1,6 +1,20 @@
-// Cross-process FIFO budget for decoded chunk caches. SQLite serializes the
-// rename, accounting and eviction together (payloads are written before that);
-// reads never wait on this index.
+// Cross-process FIFO budget for decoded chunk caches, plus the cache's publication log.
+// Payloads are written to a temporary first; SQLite serializes accounting, eviction and the
+// publication log, never the rename itself. Reads never wait on this index.
+//
+// Publication protocol (docs/source-reading.md, "Cache publication log"):
+//   1. reserve:  one transaction charges the budget and records a pending row
+//                (device, inode, size, target, token, pub_seq = 0) for the temporary file.
+//   2. rename:   outside every lock and transaction; the file becomes visible here.
+//   3. finalize: one transaction assigns the next pub_state.seq to the row.
+// A reader's snapshot (SqlitePubReader::snapshot) reads pub_state and every pending row in one
+// read transaction and stats each pending target, so a file renamed before the snapshot is
+// pre-existing even while its finalize is still pending, failed, or killed, and a file renamed
+// after it is recognisable from its pending or later-sequenced row. Pending rows are never
+// deleted once their file may be visible: recover_pending() finalizes them.
+// After every committed change of the log (and before any rename it allows) a writer stamps a
+// fresh random token into <root>/.vc_reader_cache.sqlite3-pub, so a reader learns with one
+// pread whether the log changed since its snapshot, without an SQLite read transaction.
 #pragma once
 
 #include "chunk_io.hpp"
@@ -42,7 +56,11 @@ public:
             throw std::runtime_error(error);
         }
         sqlite3_busy_timeout(db_, 60000);
+        std::size_t recovered = 0;
         try {
+            gen_ = File(platform::open_file(root_ / ".vc_reader_cache.sqlite3-pub", O_RDWR | O_CREAT, 0644));
+            if (!gen_)
+                throw std::system_error(errno, std::generic_category(), "open cache publication generation");
             // PRAGMA journal_mode=WAL cannot run inside a transaction; when multiple processes
             // create the same new SQLite file simultaneously, SQLite may return SQLITE_BUSY
             // immediately during rollback-to-WAL mode transition without waiting on busy_timeout.
@@ -86,6 +104,17 @@ public:
                      " ctime_s INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,"
                      " pub_seq INTEGER NOT NULL, PRIMARY KEY(device, inode));"
                      "CREATE INDEX IF NOT EXISTS pub_inodes_seq ON pub_inodes(pub_seq);");
+                // Pending-publication columns (pub_seq = 0): the target a reader's snapshot
+                // stats, the temporary recovery checks, and the writer's ownership token.
+                bool has_target = false;
+                {
+                    Statement cols(db_, "SELECT 1 FROM pragma_table_info('pub_inodes') WHERE name='target'");
+                    has_target = cols.step();
+                }
+                if (!has_target)
+                    exec("ALTER TABLE pub_inodes ADD COLUMN target TEXT;"
+                         "ALTER TABLE pub_inodes ADD COLUMN tmp TEXT;"
+                         "ALTER TABLE pub_inodes ADD COLUMN token INTEGER NOT NULL DEFAULT 0;");
                 std::uint64_t seed_epoch = 0;
                 while (seed_epoch == 0) {
                     std::random_device rd;
@@ -97,6 +126,7 @@ public:
                     init_pub.step();
                 }
                 pub_epoch_id_ = static_cast<std::uint64_t>(number("SELECT epoch_id FROM pub_state WHERE id=1"));
+                recovered = recover_pending();
                 clean_downloads();
                 // Budgets used to be seeded at 1 GiB, which nobody chose and which evicted the
                 // cache of whoever opened the root without a limit. Once, per index: lift it.
@@ -109,6 +139,8 @@ public:
                 if (number("SELECT max_bytes FROM budget WHERE id=1") != std::numeric_limits<std::int64_t>::max())
                     reconcile();
             });
+            if (recovered)
+                bump_generation();
         } catch (...) {
             sqlite3_close(db_);
             db_ = nullptr;
@@ -178,76 +210,43 @@ public:
     // owned_file also registers non-Zarr payloads for startup reconciliation.
     // They share the same budget and atomic publication as numeric chunks.
     void write(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false,
-               const std::function<void(const platform::FileStat&)>& after_publish = {},
-               const std::function<void(const platform::FileStat&)>& before_rename = {})
+               const std::function<void(const platform::FileStat&)>& after_publish = {})
     {
         std::function<void(const PublishInfo&)> wrapped;
         if (after_publish)
             wrapped = [&](const PublishInfo& info) { after_publish(info.stat); };
-        write_published(path, data, size, owned_file, wrapped, before_rename);
+        write_published(path, data, size, owned_file, wrapped);
     }
 
-    // Same as write(), delivering the atomic PublishInfo (FileStat, immediate post-rename
-    // timestamp, and SQLite monotonic publication sequence assigned in the same transaction
-    // as rename) to after_publish strictly outside DiskCache::mutex_ and SQLite COMMIT.
+    // Same as write(), delivering the PublishInfo (post-rename FileStat, rename time and the
+    // publication sequence the finalize assigned) to after_publish outside every lock. A chunk
+    // the budget cannot admit (larger than it, or only in-flight reservations left to evict) is
+    // served without caching. after_publish runs whenever the rename happened, also when the
+    // finalize failed (its error is rethrown afterwards; the row then stays pending, which every
+    // reader treats as published after its snapshot unless it saw the file at the snapshot).
     void write_published(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false,
-                         const std::function<void(const PublishInfo&)>& after_publish = {},
-                         const std::function<void(const platform::FileStat&)>& before_rename = {})
+                         const std::function<void(const PublishInfo&)>& after_publish = {})
     {
         check_path(path);
         if (!leaves_free_space(size))
             return;
         // The payload goes to its per-thread temporary outside the index's lock, so writers
-        // only serialize on the rename, accounting and eviction. Unpublished, it is unlinked.
+        // only serialize on accounting, eviction and the log. Unpublished, it is unlinked.
         AtomicFile file(path);
         file.write(data, size);
-        PublishInfo info{};
-        info.pub_epoch_id = pub_epoch_id_;
-        bool have_stat = false;
-        {
-            std::lock_guard lock(mutex_);
-            transaction([&] {
-                const auto available = number("SELECT max_bytes FROM budget WHERE id=1") - reserved_bytes();
-                if (size > static_cast<std::uint64_t>(available))
-                    return;  // A chunk larger than the budget is served without caching.
-                evict_to(available - static_cast<std::int64_t>(size));
-                have_stat = file.publish(false, &info.stat, before_rename, &info.rename_ns);
-                info.pub_seq = record_pub_locked(info.stat, have_stat);
-                record(path, static_cast<std::int64_t>(size));
-                if (owned_file) {
-                    Statement owned(db_, "INSERT OR IGNORE INTO files(path) VALUES(?)");
-                    owned.text(1, path); owned.step();
-                }
-                evict();
-            });
-        }
-        if (after_publish && have_stat)
-            after_publish(info);
+        publish(file, path, static_cast<std::int64_t>(size), true, owned_file, after_publish);
     }
 
-    // Atomically publishes a zero-byte missing marker under this cache root, assigning a
-    // cross-process monotonic publication sequence in the same SQLite transaction without
-    // charging or evicting the chunk byte budget.
+    // Publishes a zero-byte missing marker under this cache root through the same publication
+    // log, without charging or evicting the chunk byte budget.
     void write_missing(const std::string& path,
-                       const std::function<void(const PublishInfo&)>& after_publish = {},
-                       const std::function<void(const platform::FileStat&)>& before_rename = {})
+                       const std::function<void(const PublishInfo&)>& after_publish = {})
     {
         check_path(path);
         if (!leaves_free_space(0))
             return;
         AtomicFile file(path);
-        PublishInfo info{};
-        info.pub_epoch_id = pub_epoch_id_;
-        bool have_stat = false;
-        {
-            std::lock_guard lock(mutex_);
-            transaction([&] {
-                have_stat = file.publish(false, &info.stat, before_rename, &info.rename_ns);
-                info.pub_seq = record_pub_locked(info.stat, have_stat);
-            });
-        }
-        if (after_publish && have_stat)
-            after_publish(info);
+        publish(file, path, 0, false, false, after_publish);
     }
 
     std::int64_t max_bytes()
@@ -447,39 +446,218 @@ private:
         s.step();
     }
 
+    // Finalized rows kept for readers; older ones are trimmed and covered by evicted_max_seq.
+    // Pending rows (pub_seq = 0) are never trimmed: they are bounded by the writes in flight
+    // plus abandoned temporaries younger than kAbandonedTemporaryNs.
     static constexpr std::uint64_t kMaxPubLogEntries = 8192;
+    static constexpr std::int64_t kAbandonedTemporaryNs = 24LL * 3600 * 1000000000LL;
 
-    std::uint64_t record_pub_locked(const platform::FileStat& st, bool have_stat)
+    struct Reservation {
+        std::uint64_t device = 0, inode = 0;
+        std::int64_t token = 0;
+    };
+
+    static std::int64_t new_token()
+    {
+        thread_local std::mt19937_64 rng{std::random_device{}() ^
+                                         (static_cast<std::uint64_t>(std::random_device{}()) << 32)};
+        std::int64_t t = 0;
+        while (t == 0) t = static_cast<std::int64_t>(rng() >> 1);
+        return t;
+    }
+
+    // reserve -> rename -> finalize (see the top of this file).
+    void publish(AtomicFile& file, const std::string& path, std::int64_t size, bool charge, bool owned_file,
+                 const std::function<void(const PublishInfo&)>& after_publish)
+    {
+        platform::FileStat pre{};
+        if (platform::fstat(file.fd(), pre) != 0)
+            throw std::system_error(errno, std::generic_category(), "stat " + file.temporary_path());
+        Reservation r{pre.device, pre.inode, new_token()};
+        bool admitted = false;
+        {
+            std::lock_guard lock(mutex_);
+            transaction([&] {
+                if (charge) {
+                    const auto available = number("SELECT max_bytes FROM budget WHERE id=1") - reserved_bytes();
+                    if (size > available || !evict_to(available - size))
+                        return;  // served without caching
+                    record(path, size);
+                    if (owned_file) {
+                        Statement owned(db_, "INSERT OR IGNORE INTO files(path) VALUES(?)");
+                        owned.text(1, path); owned.step();
+                    }
+                }
+                if (r.inode != 0) {
+                    // Replaces a row left by an unlinked file whose inode the temporary reuses.
+                    Statement ps(db_,
+                        "INSERT INTO pub_inodes(device,inode,size,mtime_s,mtime_ns,ctime_s,ctime_ns,pub_seq,target,tmp,token) "
+                        "VALUES(?,?,?,?,?,?,?,0,?,?,?) ON CONFLICT(device,inode) DO UPDATE SET "
+                        "size=excluded.size,mtime_s=excluded.mtime_s,mtime_ns=excluded.mtime_ns,ctime_s=excluded.ctime_s,"
+                        "ctime_ns=excluded.ctime_ns,pub_seq=0,target=excluded.target,tmp=excluded.tmp,token=excluded.token");
+                    ps.integer(1, static_cast<std::int64_t>(r.device));
+                    ps.integer(2, static_cast<std::int64_t>(r.inode));
+                    ps.integer(3, size);
+                    ps.integer(4, pre.modified.seconds);
+                    ps.integer(5, pre.modified.nanoseconds);
+                    ps.integer(6, pre.changed.seconds);
+                    ps.integer(7, pre.changed.nanoseconds);
+                    ps.text(8, path);
+                    ps.text(9, file.temporary_path());
+                    ps.integer(10, r.token);
+                    ps.step();
+                }
+                admitted = true;
+            });
+            // Before the rename: a reader whose snapshot preceded this reservation must see the
+            // log as changed. If this fails the row stays pending without a rename (recovery).
+            if (admitted)
+                bump_generation();
+        }
+        if (!admitted)
+            return;
+        PublishInfo info{};
+        info.pub_epoch_id = pub_epoch_id_;
+        bool have_stat = false;
+        try {
+            have_stat = file.publish(false, &info.stat, &info.rename_ns);
+        } catch (...) {
+            // Not renamed: no reader can hold this file, so its reservation can go. Renamed
+            // (an error after the rename): the row stays pending and recover_pending() ends it.
+            if (!file.temporary_path().empty())
+                abandon(r);
+            throw;
+        }
+        std::exception_ptr failed;
+        try {
+            std::lock_guard lock(mutex_);
+            transaction([&] { info.pub_seq = finalize(r, have_stat ? &info.stat : nullptr); });
+            bump_generation();
+        } catch (...) {
+            failed = std::current_exception();
+        }
+        if (after_publish && have_stat)
+            after_publish(info);
+        if (failed)
+            std::rethrow_exception(failed);
+    }
+
+    void abandon(const Reservation& r) noexcept
+    {
+        if (r.inode == 0)
+            return;
+        try {
+            std::lock_guard lock(mutex_);
+            transaction([&] {
+                Statement s(db_, "DELETE FROM pub_inodes WHERE device=? AND inode=? AND token=? AND pub_seq=0");
+                s.integer(1, static_cast<std::int64_t>(r.device));
+                s.integer(2, static_cast<std::int64_t>(r.inode));
+                s.integer(3, r.token);
+                s.step();
+            });
+            bump_generation();
+        } catch (...) {}  // a pending row whose temporary is gone is finalized by recovery
+    }
+
+    // Assigns the next publication sequence to a pending row this reservation still owns.
+    // `st` (post-rename identity) refines the row; without it the reserved identity stays.
+    std::uint64_t finalize(const Reservation& r, const platform::FileStat* st)
     {
         exec("UPDATE pub_state SET seq=seq+1 WHERE id=1");
         const auto pub_seq = static_cast<std::uint64_t>(number("SELECT seq FROM pub_state WHERE id=1"));
-        if (have_stat && st.inode != 0) {
-            Statement ps(db_,
-                "INSERT INTO pub_inodes(device,inode,size,mtime_s,mtime_ns,ctime_s,ctime_ns,pub_seq) "
-                "VALUES(?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(device,inode) DO UPDATE SET "
-                "size=excluded.size,mtime_s=excluded.mtime_s,mtime_ns=excluded.mtime_ns,"
-                "ctime_s=excluded.ctime_s,ctime_ns=excluded.ctime_ns,pub_seq=excluded.pub_seq");
-            ps.integer(1, static_cast<std::int64_t>(st.device));
-            ps.integer(2, static_cast<std::int64_t>(st.inode));
-            ps.integer(3, st.size);
-            ps.integer(4, st.modified.seconds);
-            ps.integer(5, st.modified.nanoseconds);
-            ps.integer(6, st.changed.seconds);
-            ps.integer(7, st.changed.nanoseconds);
-            ps.integer(8, static_cast<std::int64_t>(pub_seq));
-            ps.step();
-            if ((pub_seq & 255ULL) == 0 && pub_seq > kMaxPubLogEntries) {
-                const auto cutoff = pub_seq - kMaxPubLogEntries;
-                Statement del(db_, "DELETE FROM pub_inodes WHERE pub_seq <= ?");
-                del.integer(1, static_cast<std::int64_t>(cutoff));
-                del.step();
-                Statement wm(db_, "UPDATE pub_state SET evicted_max_seq=MAX(evicted_max_seq,?) WHERE id=1");
-                wm.integer(1, static_cast<std::int64_t>(cutoff));
-                wm.step();
+        if (r.inode != 0) {
+            Statement ps(db_, st
+                ? "UPDATE pub_inodes SET pub_seq=?,target=NULL,tmp=NULL,size=?,mtime_s=?,mtime_ns=?,ctime_s=?,ctime_ns=? "
+                  "WHERE device=? AND inode=? AND token=? AND pub_seq=0"
+                : "UPDATE pub_inodes SET pub_seq=?,target=NULL,tmp=NULL WHERE device=? AND inode=? AND token=? AND pub_seq=0");
+            int i = 1;
+            ps.integer(i++, static_cast<std::int64_t>(pub_seq));
+            if (st) {
+                ps.integer(i++, st->size);
+                ps.integer(i++, st->modified.seconds);
+                ps.integer(i++, st->modified.nanoseconds);
+                ps.integer(i++, st->changed.seconds);
+                ps.integer(i++, st->changed.nanoseconds);
             }
+            ps.integer(i++, static_cast<std::int64_t>(r.device));
+            ps.integer(i++, static_cast<std::int64_t>(r.inode));
+            ps.integer(i++, r.token);
+            ps.step();
+        }
+        if ((pub_seq & 255ULL) == 0 && pub_seq > kMaxPubLogEntries) {
+            const auto cutoff = pub_seq - kMaxPubLogEntries;
+            Statement del(db_, "DELETE FROM pub_inodes WHERE pub_seq > 0 AND pub_seq <= ?");
+            del.integer(1, static_cast<std::int64_t>(cutoff));
+            del.step();
+            Statement wm(db_, "UPDATE pub_state SET evicted_max_seq=MAX(evicted_max_seq,?) WHERE id=1");
+            wm.integer(1, static_cast<std::int64_t>(cutoff));
+            wm.step();
         }
         return pub_seq;
+    }
+
+    // Ends pending rows left by writers that died or failed to finalize. A row is finalized
+    // (never deleted: an active reader may hold its file) once its rename has provably happened
+    // (the target has its identity) or can no longer happen (its temporary is gone). A temporary
+    // still present belongs to a writer that may be alive, unless it is older than a day: then
+    // it is removed first, which makes a later rename by a stalled writer fail instead.
+    std::size_t recover_pending()
+    {
+        struct Pending {
+            std::uint64_t device, inode;
+            std::int64_t token;
+            std::string target, tmp;
+        };
+        std::vector<Pending> rows;
+        {
+            Statement s(db_, "SELECT device,inode,token,target,tmp FROM pub_inodes WHERE pub_seq=0");
+            while (s.step()) {
+                const auto text = [&](int c) {
+                    const auto* t = sqlite3_column_text(s.get(), c);
+                    return t ? std::string(reinterpret_cast<const char*>(t)) : std::string();
+                };
+                rows.push_back({static_cast<std::uint64_t>(sqlite3_column_int64(s.get(), 0)),
+                                static_cast<std::uint64_t>(sqlite3_column_int64(s.get(), 1)),
+                                sqlite3_column_int64(s.get(), 2), text(3), text(4)});
+            }
+        }
+        std::size_t ended = 0;
+        for (const auto& p : rows) {
+            const auto holds = [&](const std::string& file, platform::FileStat& st) {
+                return !file.empty() && platform::stat_path(utf8Path(file), st) == 0 &&
+                       st.device == p.device && st.inode == p.inode;
+            };
+            const Reservation r{p.device, p.inode, p.token};
+            platform::FileStat st{};
+            if (holds(p.target, st)) {
+                finalize(r, &st);
+                ++ended;
+                continue;
+            }
+            if (holds(p.tmp, st)) {
+                const std::int64_t age = current_realtime_ns() -
+                    (st.modified.seconds * 1000000000LL + st.modified.nanoseconds);
+                if (age < kAbandonedTemporaryNs)
+                    continue;  // possibly a live writer between reserve and rename
+                std::error_code ignored;
+                std::filesystem::remove(utf8Path(p.tmp), ignored);
+                if (holds(p.tmp, st))
+                    continue;
+            }
+            // Renamed in the meantime, or renamed and since replaced, or never renamed.
+            finalize(r, holds(p.target, st) ? &st : nullptr);
+            ++ended;
+        }
+        return ended;
+    }
+
+    // Stamps a fresh token into the publication generation file (mutex_ held, after a commit).
+    void bump_generation()
+    {
+        const std::int64_t token = new_token();
+        if (::lseek(gen_.fd(), 0, SEEK_SET) != 0 ||
+            static_cast<long long>(::write(gen_.fd(), &token, sizeof token)) != static_cast<long long>(sizeof token))
+            throw std::system_error(errno, std::generic_category(), "write cache publication generation");
     }
 
     void record(const std::string& path, std::int64_t size)
@@ -610,14 +788,21 @@ private:
         }
     }
 
-    void evict_to(std::int64_t limit)
+    // Evicts oldest first down to `limit`, never a target an in-flight publication reserved
+    // (pending row). Whether it got there: only reserved chunks may be left over it.
+    bool evict_to(std::int64_t limit)
     {
         while (number("SELECT total FROM budget WHERE id=1") > limit) {
             std::string path;
             {
-                Statement s(db_, "SELECT path FROM chunks ORDER BY age,path LIMIT 1");
-                if (!s.step())
+                Statement s(db_, "SELECT path FROM chunks WHERE path NOT IN "
+                                 "(SELECT target FROM pub_inodes WHERE pub_seq=0 AND target IS NOT NULL) "
+                                 "ORDER BY age,path LIMIT 1");
+                if (!s.step()) {
+                    if (number("SELECT COUNT(*) FROM chunks") > 0)
+                        return false;
                     throw std::runtime_error("disk cache accounting is inconsistent");
+                }
                 path = reinterpret_cast<const char*>(sqlite3_column_text(s.get(), 0));
             }
             check_path(path);
@@ -628,6 +813,7 @@ private:
             Statement f(db_, "DELETE FROM files WHERE path=?");
             f.text(1, path); f.step();
         }
+        return true;
     }
 
     // One pooled client per set of credentials, so files downloaded one after another
@@ -715,6 +901,10 @@ private:
         std::sort(files.begin(), files.end());
         for (const auto& [time, file, size] : files)
             record(file, size);
+        // In-flight reservations whose rename has not happened yet keep their charge.
+        exec("UPDATE budget SET clock=clock+1 WHERE id=1;"
+             "INSERT OR IGNORE INTO chunks(path,size,age) SELECT target,size,(SELECT clock FROM budget WHERE id=1) "
+             "FROM pub_inodes WHERE pub_seq=0 AND size>0 AND target IS NOT NULL;");
         exec("DELETE FROM files WHERE path NOT IN (SELECT path FROM chunks);");
         evict();
         reconciled_ = true;
@@ -749,6 +939,7 @@ private:
 
     std::filesystem::path root_;
     sqlite3* db_ = nullptr;
+    File gen_;
     std::uint64_t pub_epoch_id_ = 0;
     std::mutex mutex_;
     bool reconciled_ = false;
@@ -757,9 +948,8 @@ private:
     std::atomic<bool> low_space_{false}, low_space_warned_{false};
 };
 
-// Lightweight, read-only, fork-safe SQLite WAL reader for cross-process DiskCache
-// publication state (`pub_state` and `pub_inodes`). Never creates database files,
-// never acquires SQLite write locks, and never contends with DiskCache::mutex_.
+// Read-only, fork-safe view of one cache root's publication log (pub_state, pub_inodes) for
+// readers. Never creates the database, never takes a write lock, never waits on DiskCache.
 class SqlitePubReader {
 public:
     struct State {
@@ -769,85 +959,147 @@ public:
         std::uint64_t evicted_max_seq = 0;
     };
 
+    // A pending publication at snapshot time: its target is statted by the reader.
+    struct Pending {
+        std::uint64_t device = 0;
+        std::uint64_t inode = 0;
+        std::string target;
+    };
+
+    // pub_state and every pending row from one read transaction (one consistent point of the
+    // log), plus the publication generation read before it (kUnknownGeneration: no fast path).
+    struct Snapshot {
+        State state;
+        std::int64_t generation = kUnknownGeneration;
+        std::vector<Pending> pending;
+    };
+    static constexpr std::int64_t kUnknownGeneration = std::numeric_limits<std::int64_t>::min();
+
     explicit SqlitePubReader(std::filesystem::path db_path) : db_path_(std::move(db_path)) {}
     ~SqlitePubReader()
     {
-        if (db_ && pid_ == platform::process_id()) {
+        if (db_ && pid_ == platform::process_id())
             close_locked();
-        }
     }
     SqlitePubReader(const SqlitePubReader&) = delete;
     SqlitePubReader& operator=(const SqlitePubReader&) = delete;
 
+    const std::filesystem::path& db_path() const noexcept { return db_path_; }
+
     State read_state()
     {
-        std::lock_guard lock(mutex_);
-        if (!ensure_open_locked())
-            return {};
-        auto s = read_state_locked();
-        if (!s.valid) {
-            close_locked();
-            if (ensure_open_locked())
-                s = read_state_locked();
-        }
-        return s;
+        return snapshot(false).state;
     }
 
-    // Classifies `st` against a snapshot `(start_epoch, start_seq)`:
-    // - returns `true` if proven published after `start_seq`;
-    // - returns `false` if proven published at or before `start_seq`;
-    // - returns `std::nullopt` if SQLite is unavailable, epoch changed, or `st` is not in `pub_inodes`.
-    // Sets `out_unchanged = true` when `pub_state.seq == start_seq` (no SQLite writes since snapshot).
-    // Sets `out_evicted_after = true` when `pub_state.evicted_max_seq > start_seq`.
+    // `with_pending` also lists pending rows. A database replaced at its path since it was
+    // opened is reopened first, so the snapshot describes the index writers now use. An
+    // unchanged generation (no committed log change since the last snapshot) reuses it.
+    Snapshot snapshot(bool with_pending = true)
+    {
+        std::lock_guard lock(mutex_);
+        Snapshot out;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (!ensure_open_locked(true))
+                return out;
+            if (gen_fd_ < 0)  // created by the first writer of this version after the index
+                gen_fd_ = platform::open_file(utf8Path(utf8String(db_path_) + "-pub"), O_RDONLY);
+            out.generation = read_generation_locked();  // before the transaction: see check_published_after
+            if (with_pending && out.generation != kUnknownGeneration && last_.state.valid &&
+                last_.generation == out.generation)
+                return last_;
+            if (read_txn_locked([&] {
+                    out.state = read_state_locked();
+                    if (!out.state.valid)
+                        return false;
+                    if (with_pending) {
+                        out.pending.clear();
+                        sqlite3_reset(stmt_pending_);
+                        int rc;
+                        while ((rc = sqlite3_step(stmt_pending_)) == SQLITE_ROW) {
+                            const auto* t = sqlite3_column_text(stmt_pending_, 2);
+                            if (t)
+                                out.pending.push_back({static_cast<std::uint64_t>(sqlite3_column_int64(stmt_pending_, 0)),
+                                                       static_cast<std::uint64_t>(sqlite3_column_int64(stmt_pending_, 1)),
+                                                       reinterpret_cast<const char*>(t)});
+                        }
+                        sqlite3_reset(stmt_pending_);
+                        if (rc != SQLITE_DONE)
+                            return false;
+                    }
+                    return true;
+                })) {
+                if (with_pending)
+                    last_ = out;
+                return out;
+            }
+            close_locked();  // e.g. tables a newer writer added since this handle prepared
+            out = {};
+        }
+        return out;
+    }
+
+    // Classifies `st` against a snapshot (start_epoch, start_seq):
+    //   true    published after the snapshot (pending row, or finalized after start_seq), or the
+    //           log the snapshot read is gone or replaced (fail closed);
+    //   false   finalized at or before start_seq;
+    //   nullopt no row for this file: pre-existing unless out_evicted_after (rows finalized after
+    //           the snapshot were trimmed) or the caller's fallback says otherwise.
+    // start_epoch == 0 means the log did not exist at the snapshot: every row is after it.
+    // Fast path: with `snapshot_generation` known and `force_lookup` false, an unchanged
+    // generation answers nullopt without SQLite and sets out_unchanged. Sound because every
+    // reservation stamps a new generation after its commit and before its rename, and the
+    // snapshot read the generation before its transaction: a file `st` (already open) renamed
+    // after the snapshot either had its reservation in the snapshot (pending_unseen, decided by
+    // the caller) or stamped a generation the snapshot did not see.
     std::optional<bool> check_published_after(const platform::FileStat& st,
                                               std::uint64_t start_epoch, std::uint64_t start_seq,
                                               bool force_lookup,
-                                              bool& out_evicted_after, bool& out_unchanged)
+                                              bool& out_evicted_after, bool& out_unchanged,
+                                              std::int64_t snapshot_generation = kUnknownGeneration)
     {
         out_evicted_after = false;
         out_unchanged = false;
-        if (start_epoch == 0)
-            return std::nullopt;
+        if (st.inode == 0)
+            return std::nullopt;  // no file identity: the log cannot name this file
         std::lock_guard lock(mutex_);
-        if (!ensure_open_locked())
-            return std::nullopt;
-        auto cur = read_state_locked();
-        if (!cur.valid) {
-            close_locked();
-            if (!ensure_open_locked())
-                return std::nullopt;
-            cur = read_state_locked();
-        }
-        if (!cur.valid || cur.epoch_id != start_epoch)
-            return std::nullopt;
-        if (cur.seq == start_seq) {
+        if (!ensure_open_locked(false))
+            return start_epoch == 0 ? std::nullopt : std::optional<bool>(true);
+        if (!force_lookup && snapshot_generation != kUnknownGeneration &&
+            read_generation_locked() == snapshot_generation) {
             out_unchanged = true;
-            if (!force_lookup)
-                return std::nullopt;
+            return std::nullopt;
         }
-        if (st.inode != 0 && stmt_lookup_) {
+        if (start_epoch != 0) {
+            platform::FileStat now{};
+            if (platform::stat_path(db_path_, now) != 0 || now.device != db_id_.device || now.inode != db_id_.inode)
+                return true;  // the index was replaced after the snapshot: fail closed
+        }
+        bool have_row = false;
+        std::int64_t row_size = 0;
+        std::uint64_t row_seq = 0;
+        State cur{};
+        const bool ok = read_txn_locked([&] {
             sqlite3_reset(stmt_lookup_);
-            sqlite3_clear_bindings(stmt_lookup_);
             sqlite3_bind_int64(stmt_lookup_, 1, static_cast<std::int64_t>(st.device));
             sqlite3_bind_int64(stmt_lookup_, 2, static_cast<std::int64_t>(st.inode));
             const int rc = sqlite3_step(stmt_lookup_);
             if (rc == SQLITE_ROW) {
-                const std::int64_t size = sqlite3_column_int64(stmt_lookup_, 0);
-                const std::int64_t ms = sqlite3_column_int64(stmt_lookup_, 1);
-                const std::int64_t mns = sqlite3_column_int64(stmt_lookup_, 2);
-                const std::int64_t cs = sqlite3_column_int64(stmt_lookup_, 3);
-                const std::int64_t cns = sqlite3_column_int64(stmt_lookup_, 4);
-                const std::uint64_t pseq = static_cast<std::uint64_t>(sqlite3_column_int64(stmt_lookup_, 5));
-                sqlite3_reset(stmt_lookup_);
-                if (size == st.size &&
-                    ms == st.modified.seconds && mns == st.modified.nanoseconds &&
-                    cs == st.changed.seconds && cns == st.changed.nanoseconds) {
-                    return pseq > start_seq;
-                }
-            } else {
-                sqlite3_reset(stmt_lookup_);
+                have_row = true;
+                row_size = sqlite3_column_int64(stmt_lookup_, 0);
+                row_seq = static_cast<std::uint64_t>(sqlite3_column_int64(stmt_lookup_, 1));
             }
-        }
+            sqlite3_reset(stmt_lookup_);
+            if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+                return false;
+            cur = read_state_locked();
+            return cur.valid;
+        });
+        if (!ok)
+            return start_epoch == 0 ? std::nullopt : std::optional<bool>(true);
+        if (start_epoch != 0 && cur.epoch_id != start_epoch)
+            return true;  // the index was replaced after the snapshot
+        if (have_row && row_size == st.size)
+            return row_seq == 0 || row_seq > start_seq;
         out_evicted_after = cur.evicted_max_seq > start_seq;
         return std::nullopt;
     }
@@ -855,65 +1107,83 @@ public:
 private:
     void close_locked()
     {
-        if (stmt_state_) { sqlite3_finalize(stmt_state_); stmt_state_ = nullptr; }
-        if (stmt_lookup_) { sqlite3_finalize(stmt_lookup_); stmt_lookup_ = nullptr; }
+        for (auto* stmt : {&stmt_state_, &stmt_lookup_, &stmt_pending_})
+            if (*stmt) { sqlite3_finalize(*stmt); *stmt = nullptr; }
         if (db_) { sqlite3_close(db_); db_ = nullptr; }
+        if (gen_fd_ >= 0) { ::close(gen_fd_); gen_fd_ = -1; }
+        last_ = {};
     }
 
-    bool ensure_open_locked()
+    template <class F> bool read_txn_locked(F work)
+    {
+        if (sqlite3_exec(db_, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK)
+            return false;
+        const bool ok = work();
+        sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr);
+        return ok;
+    }
+
+    bool ensure_open_locked(bool check_identity)
     {
         const long pid = platform::process_id();
         if (db_ && pid_ != pid) {
             // Abandon inherited sqlite3 handle in forked child without closing it.
             db_ = nullptr;
-            stmt_state_ = nullptr;
-            stmt_lookup_ = nullptr;
-            pid_ = pid;
+            stmt_state_ = stmt_lookup_ = stmt_pending_ = nullptr;
+            if (gen_fd_ >= 0) { ::close(gen_fd_); gen_fd_ = -1; }
+            last_ = {};
         }
-        if (db_) {
-            if (!stmt_state_)
-                prepare_stmts_locked();
-            return stmt_state_ != nullptr;
+        pid_ = pid;
+        if (db_ && check_identity) {
+            platform::FileStat now{};
+            if (platform::stat_path(db_path_, now) != 0 || now.device != db_id_.device || now.inode != db_id_.inode)
+                close_locked();
         }
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(db_path_, ec) || ec)
+        if (db_)
+            return true;
+        platform::FileStat id{};
+        if (platform::stat_path(db_path_, id) != 0 || !id.regular)
             return false;
         const std::string path_str = utf8String(db_path_);
         if (sqlite3_open_v2(path_str.c_str(), &db_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
             if (db_) { sqlite3_close(db_); db_ = nullptr; }
             return false;
         }
-        pid_ = pid;
+        db_id_ = id;
         sqlite3_busy_timeout(db_, 5000);
-        prepare_stmts_locked();
-        return stmt_state_ != nullptr;
+        const auto prepare = [&](const char* sql, sqlite3_stmt** stmt) {
+            return sqlite3_prepare_v2(db_, sql, -1, stmt, nullptr) == SQLITE_OK;
+        };
+        if (!prepare("SELECT epoch_id,seq,evicted_max_seq FROM pub_state WHERE id=1", &stmt_state_) ||
+            !prepare("SELECT size,pub_seq FROM pub_inodes WHERE device=? AND inode=?", &stmt_lookup_) ||
+            !prepare("SELECT device,inode,target FROM pub_inodes WHERE pub_seq=0", &stmt_pending_)) {
+            close_locked();  // no publication log here (yet): an older index or a foreign file
+            return false;
+        }
+        gen_fd_ = platform::open_file(utf8Path(utf8String(db_path_) + "-pub"), O_RDONLY);
+        return true;
     }
 
-    void prepare_stmts_locked()
+    // The token last stamped into <index>-pub (0 before any), or kUnknownGeneration when the
+    // file is absent, unreadable, or was unlinked (an index reset) since it was opened.
+    std::int64_t read_generation_locked()
     {
-        if (!db_)
-            return;
-        if (!stmt_state_) {
-            if (sqlite3_prepare_v2(db_, "SELECT epoch_id,seq,evicted_max_seq FROM pub_state WHERE id=1",
-                                   -1, &stmt_state_, nullptr) != SQLITE_OK) {
-                if (stmt_state_) { sqlite3_finalize(stmt_state_); stmt_state_ = nullptr; }
-                return;
-            }
-        }
-        if (!stmt_lookup_) {
-            if (sqlite3_prepare_v2(db_,
-                                   "SELECT size,mtime_s,mtime_ns,ctime_s,ctime_ns,pub_seq "
-                                   "FROM pub_inodes WHERE device=? AND inode=?",
-                                   -1, &stmt_lookup_, nullptr) != SQLITE_OK) {
-                if (stmt_lookup_) { sqlite3_finalize(stmt_lookup_); stmt_lookup_ = nullptr; }
-            }
-        }
+        if (gen_fd_ < 0)
+            return kUnknownGeneration;
+#ifndef _WIN32
+        struct ::stat gst {};
+        if (::fstat(gen_fd_, &gst) != 0 || gst.st_nlink == 0)
+            return kUnknownGeneration;
+#endif
+        std::int64_t token = 0;
+        const auto n = platform::pread(gen_fd_, &token, sizeof token, 0);
+        if (n == 0)
+            return 0;
+        return n == static_cast<std::int64_t>(sizeof token) ? token : kUnknownGeneration;
     }
 
     State read_state_locked()
     {
-        if (!stmt_state_)
-            return {};
         sqlite3_reset(stmt_state_);
         const int rc = sqlite3_step(stmt_state_);
         State out{};
@@ -931,8 +1201,73 @@ private:
     long pid_ = platform::process_id();
     std::mutex mutex_;
     sqlite3* db_ = nullptr;
+    platform::FileStat db_id_{};
+    int gen_fd_ = -1;
+    Snapshot last_;
     sqlite3_stmt* stmt_state_ = nullptr;
     sqlite3_stmt* stmt_lookup_ = nullptr;
+    sqlite3_stmt* stmt_pending_ = nullptr;
 };
+
+// Adds one cache layer to a read's snapshot (docs/source-reading.md, "Cache publication log"):
+// one read transaction of its log (state, pending publications), then a stat of
+// each pending target. A pending file already at its target was visible before the read and is
+// pre-existing whenever its finalize commits; one not there yet can only become visible after
+// the snapshot. Without a readable log (`reader` null or no log yet), whatever log appears later
+// at one of `late_candidates` (nearest first) records only publications after the snapshot.
+// Never waits on writers.
+inline void snapshot_layer(const std::string& layer_root, const std::shared_ptr<SqlitePubReader>& reader,
+                           std::vector<std::filesystem::path> late_candidates, DiskVisibilitySnapshot& vis)
+{
+    DiskLayerSnapshot ls;
+    ls.layer_root = layer_root;
+    const auto snap = reader ? reader->snapshot() : SqlitePubReader::Snapshot{};
+    if (snap.state.valid && snap.state.epoch_id != 0) {
+        ls.has_sqlite = true;
+        ls.sqlite_epoch_id = snap.state.epoch_id;
+        ls.sqlite_start_seq = snap.state.seq;
+        for (const auto& p : snap.pending) {
+            platform::FileStat cur{};
+            if (platform::stat_path(utf8Path(p.target), cur) == 0 && cur.regular &&
+                cur.device == p.device && cur.inode == p.inode)
+                vis.preexisting_inflight.push_back(cur);
+            else
+                vis.pending_unseen.emplace_back(p.device, p.inode);
+        }
+        ls.check_sqlite = [reader, gen = snap.generation](
+                const platform::FileStat& st, std::uint64_t epoch, std::uint64_t start_seq,
+                bool force_lookup, bool& evicted_after, bool& unchanged) {
+            return reader->check_published_after(st, epoch, start_seq, force_lookup, evicted_after, unchanged, gen);
+        };
+    } else {
+        struct LateLog {
+            std::vector<std::filesystem::path> candidates;
+            std::mutex mutex;
+            std::shared_ptr<SqlitePubReader> reader;
+        };
+        auto late = std::make_shared<LateLog>();
+        late->candidates = std::move(late_candidates);
+        if (reader)
+            late->candidates.insert(late->candidates.begin(), reader->db_path());
+        ls.check_sqlite = [late](const platform::FileStat& st, std::uint64_t, std::uint64_t, bool,
+                                 bool& evicted_after, bool& unchanged) -> std::optional<bool> {
+            evicted_after = unchanged = false;
+            std::shared_ptr<SqlitePubReader> r;
+            {
+                std::lock_guard lock(late->mutex);
+                for (std::size_t i = 0; !late->reader && i < late->candidates.size(); ++i) {
+                    platform::FileStat db{};
+                    if (platform::stat_path(late->candidates[i], db) == 0 && db.regular)
+                        late->reader = std::make_shared<SqlitePubReader>(late->candidates[i]);
+                }
+                r = late->reader;
+            }
+            if (!r)
+                return std::nullopt;
+            return r->check_published_after(st, 0, 0, true, evicted_after, unchanged);
+        };
+    }
+    vis.layers.push_back(std::move(ls));
+}
 
 }  // namespace vcr

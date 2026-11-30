@@ -61,20 +61,15 @@ observing `HTTP 412` on that same superseded index share the completed refresh),
 and any incompatible shard replacement after commitment raises rather than
 returning mixed-revision chunks or persisting contradictory offline cache
 entries. Pre-existing memory, write-behind, and disk cache entries already visible
-before the read begins remain trusted without remote revalidation—even when
-their provenance callbacks are still pending or complete after the read
-snapshot—with reused `mmap` mappings checked in configured cache directory
-precedence order; compatible cache entries and missing markers that become
-visible during an active read—including across independent readers and
-processes sharing a cache directory—remain usable after post-rename
-file-identity (`device`, `inode`, `size`, `mtime`, `ctime`) and content-digest
-provenance verification against the exact open file descriptor or memory entry
-via monotonic publication ordering and a bounded per-layer provenance store
-(storing SHA-256 shard identities without query credentials, preserving
-surviving-file records across out-of-order callbacks, honoring the disk cache
-free-space floor, and closing inherited lock descriptors on fork), while
-incompatible or unprovenanced post-snapshot publications cannot bypass the
-read's shard revision check. Full byte-level
+before the read begins remain trusted without remote revalidation, with reused
+`mmap` mappings checked in configured cache directory precedence order. Disk
+entries that become visible during the read (see "Cache publication log" below)
+are used only after file-identity (`device`, `inode`, `size`, `mtime`, `ctime`)
+and content-digest provenance verification against the exact open file
+descriptor, through a bounded per-layer provenance store (SHA-256 shard
+identities without query credentials, honoring the disk cache free-space floor
+and closing inherited lock descriptors on fork); incompatible or unprovenanced
+ones cannot bypass the read's shard revision check. Full byte-level
 revision consistency across ranges and windows requires strong ETags (enforced
 via `If-Match`); when a server provides only a weak ETag or omits `ETag`, the
 reader disables range merging and cross-visit index retention, checks `ETag`
@@ -245,6 +240,39 @@ tiles/strips, including planar channels and separate channel pages. Dimensions
 and conservative decoder/scratch estimates are checked before allocation.
 Opaque codec internals prevent these estimates from being a hard OS RSS limit.
 Small outputs do not retain uncached whole-image allocations.
+
+### Cache publication log
+
+Every writable cache root (with or without `cache_max_bytes`) keeps a
+publication log in its SQLite index, which tells a remote sharded read which
+cached files were already visible when it began. A cache write reserves its file
+in one transaction (a pending row naming the temporary file's identity and
+target; the budget is charged then and the reserved target is never evicted),
+renames the file outside every lock, and then finalizes the row with the next
+publication sequence. After every committed change of the log, before any rename
+it allows, the writer stamps a fresh token into `.vc_reader_cache.sqlite3-pub`.
+A read's snapshot reads that token and then, in one read transaction, the
+sequence and the pending rows, and stats each pending target. A file is
+pre-existing if it was at its target during that snapshot (whenever its finalize
+commits, fails or is killed) or finalized at or before the snapshot's sequence;
+it was published after the snapshot if its row is still pending and it was not
+at its target, or finalized later. Readers never wait for writers, and no wall
+clock decides any file the log describes. A writer that dies between rename and
+finalize leaves a pending row; whichever process next opens the root's index
+finalizes it (rows are finalized, never deleted, once their file may be
+visible). A temporary file left by a writer that died before its rename is
+removed by that recovery after a day, which bounds pending rows by the writes in
+flight. Finalized rows are trimmed beyond 8192; a read whose snapshot predates
+trimmed rows treats every file the log does not name as published after it.
+
+Only writers of this version use the log. A file the log does not name (written
+by an older version or another tool, before the log existed, or on a filesystem
+without file identities) counts as pre-existing unless its ctime is after the
+snapshot: best effort only, since filesystem timestamps can be coarse. A cache
+root without an index at the snapshot treats everything a later index records as
+published after it. Replacing or deleting the index during a read makes the read
+treat later-published files as unverified (it refetches or raises). Cache
+directories whose root cannot hold the index are read but not written.
 
 Shared decode work is serialized, including conversions. Source readers default
 to one decode/read thread per worker. Pickle stores configuration and descriptors;
