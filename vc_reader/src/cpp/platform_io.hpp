@@ -68,6 +68,8 @@ void sync_directory(const std::filesystem::path& directory, const std::string& w
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable);
 int fstat(int fd, FileStat& out);
 int stat_path(const std::filesystem::path& path, FileStat& out);
+// Whether the open file has no name left (deleted, or pending deletion), or cannot be queried.
+bool unlinked(int fd);
 const std::uint8_t* map_read(int fd, std::size_t size);
 void unmap(const std::uint8_t* data, std::size_t size);
 // No-op on Windows.
@@ -139,6 +141,13 @@ inline int fstat(int fd, FileStat& out)
     out.device = static_cast<std::uint64_t>(st.st_dev);
     out.inode = static_cast<std::uint64_t>(st.st_ino);
     return 0;
+}
+
+// Whether the open file has no name left (st_nlink 0), or cannot be queried.
+inline bool unlinked(int fd)
+{
+    struct stat st{};
+    return ::fstat(fd, &st) != 0 || st.st_nlink == 0;
 }
 
 inline int stat_path(const std::filesystem::path& path, FileStat& out)

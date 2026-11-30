@@ -194,6 +194,19 @@ int fstat(int fd, FileStat& out)
     return 0;
 }
 
+bool unlinked(int fd)
+{
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT >= 0x0600
+    FILE_STANDARD_INFO info{};
+    if (!::GetFileInformationByHandleEx(os_handle(fd), FileStandardInfo, &info, sizeof(info)))
+        return true;
+    return info.DeletePending || info.NumberOfLinks == 0;
+#else
+    BY_HANDLE_FILE_INFORMATION info{};
+    return !::GetFileInformationByHandle(os_handle(fd), &info) || info.nNumberOfLinks == 0;
+#endif
+}
+
 int stat_path(const std::filesystem::path& path, FileStat& out)
 {
     const HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr,

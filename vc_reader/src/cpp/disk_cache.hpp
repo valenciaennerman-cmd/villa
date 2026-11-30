@@ -1168,13 +1168,8 @@ private:
     // file is absent, unreadable, or was unlinked (an index reset) since it was opened.
     std::int64_t read_generation_locked()
     {
-        if (gen_fd_ < 0)
+        if (gen_fd_ < 0 || platform::unlinked(gen_fd_))
             return kUnknownGeneration;
-#ifndef _WIN32
-        struct ::stat gst {};
-        if (::fstat(gen_fd_, &gst) != 0 || gst.st_nlink == 0)
-            return kUnknownGeneration;
-#endif
         std::int64_t token = 0;
         const auto n = platform::pread(gen_fd_, &token, sizeof token, 0);
         if (n == 0)
