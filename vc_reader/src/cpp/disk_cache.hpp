@@ -8,6 +8,7 @@
 #include "vc_reader/zarr.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <iostream>
 #include <sqlite3.h>
 #include <algorithm>
@@ -15,6 +16,9 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <random>
+#include <thread>
 #include <tuple>
 
 namespace vcr {
@@ -39,24 +43,60 @@ public:
         }
         sqlite3_busy_timeout(db_, 60000);
         try {
-            exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;"
-                 "CREATE TABLE IF NOT EXISTS budget(id INTEGER PRIMARY KEY, max_bytes INTEGER,"
-                 " total INTEGER NOT NULL DEFAULT 0, clock INTEGER NOT NULL DEFAULT 0);"
-                 "INSERT OR IGNORE INTO budget(id,max_bytes) VALUES(1,9223372036854775807);"
-                 "CREATE TABLE IF NOT EXISTS chunks(path TEXT PRIMARY KEY, size INTEGER, age INTEGER);"
-                 "CREATE INDEX IF NOT EXISTS oldest_chunk ON chunks(age,path);"
-                 "CREATE TRIGGER IF NOT EXISTS add_chunk AFTER INSERT ON chunks BEGIN "
-                 "UPDATE budget SET total=total+new.size WHERE id=1; END;"
-                 "CREATE TRIGGER IF NOT EXISTS remove_chunk AFTER DELETE ON chunks BEGIN "
-                 "UPDATE budget SET total=total-old.size WHERE id=1; END;"
-                 "CREATE TRIGGER IF NOT EXISTS resize_chunk AFTER UPDATE OF size ON chunks BEGIN "
-                 "UPDATE budget SET total=total+new.size-old.size WHERE id=1; END;");
-            // Remote files this budget downloaded (open_file); files found in place are not owned.
-            exec("DROP TABLE IF EXISTS file_headers;"
-                 "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY);");
-            exec("CREATE TABLE IF NOT EXISTS adopted_namespaces(path TEXT PRIMARY KEY);");
-            exec("CREATE TABLE IF NOT EXISTS downloads(path TEXT PRIMARY KEY, size INTEGER NOT NULL);");
+            // PRAGMA journal_mode=WAL cannot run inside a transaction; when multiple processes
+            // create the same new SQLite file simultaneously, SQLite may return SQLITE_BUSY
+            // immediately during rollback-to-WAL mode transition without waiting on busy_timeout.
+            for (int attempt = 0;; ++attempt) {
+                const int rc = sqlite3_exec(db_, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;",
+                                            nullptr, nullptr, nullptr);
+                if (rc == SQLITE_OK)
+                    break;
+                if ((rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && attempt < 200) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(std::min(50, 2 + attempt)));
+                    continue;
+                }
+                throw std::runtime_error(sqlite3_errmsg(db_));
+            }
+            // Run all schema DDL and initial seeding atomically inside BEGIN IMMEDIATE so
+            // concurrent process startups serialize cleanly without SHARED->RESERVED deadlocks.
             transaction([&] {
+                exec("CREATE TABLE IF NOT EXISTS budget(id INTEGER PRIMARY KEY, max_bytes INTEGER,"
+                     " total INTEGER NOT NULL DEFAULT 0, clock INTEGER NOT NULL DEFAULT 0);"
+                     "INSERT OR IGNORE INTO budget(id,max_bytes) VALUES(1,9223372036854775807);"
+                     "CREATE TABLE IF NOT EXISTS chunks(path TEXT PRIMARY KEY, size INTEGER, age INTEGER);"
+                     "CREATE INDEX IF NOT EXISTS oldest_chunk ON chunks(age,path);"
+                     "CREATE TRIGGER IF NOT EXISTS add_chunk AFTER INSERT ON chunks BEGIN "
+                     "UPDATE budget SET total=total+new.size WHERE id=1; END;"
+                     "CREATE TRIGGER IF NOT EXISTS remove_chunk AFTER DELETE ON chunks BEGIN "
+                     "UPDATE budget SET total=total-old.size WHERE id=1; END;"
+                     "CREATE TRIGGER IF NOT EXISTS resize_chunk AFTER UPDATE OF size ON chunks BEGIN "
+                     "UPDATE budget SET total=total+new.size-old.size WHERE id=1; END;"
+                     // Remote files this budget downloaded (open_file); files found in place are not owned.
+                     "DROP TABLE IF EXISTS file_headers;"
+                     "CREATE TABLE IF NOT EXISTS files(path TEXT PRIMARY KEY);"
+                     "CREATE TABLE IF NOT EXISTS adopted_namespaces(path TEXT PRIMARY KEY);"
+                     "CREATE TABLE IF NOT EXISTS downloads(path TEXT PRIMARY KEY, size INTEGER NOT NULL);"
+                     // Cross-process monotonic publication state (never reset by reconcile()).
+                     "CREATE TABLE IF NOT EXISTS pub_state("
+                     "id INTEGER PRIMARY KEY, epoch_id INTEGER NOT NULL,"
+                     " seq INTEGER NOT NULL DEFAULT 0, evicted_max_seq INTEGER NOT NULL DEFAULT 0);"
+                     "CREATE TABLE IF NOT EXISTS pub_inodes("
+                     "device INTEGER NOT NULL, inode INTEGER NOT NULL, size INTEGER NOT NULL,"
+                     " mtime_s INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,"
+                     " ctime_s INTEGER NOT NULL, ctime_ns INTEGER NOT NULL,"
+                     " pub_seq INTEGER NOT NULL, PRIMARY KEY(device, inode));"
+                     "CREATE INDEX IF NOT EXISTS pub_inodes_seq ON pub_inodes(pub_seq);");
+                std::uint64_t seed_epoch = 0;
+                while (seed_epoch == 0) {
+                    std::random_device rd;
+                    seed_epoch = (static_cast<std::uint64_t>(rd()) << 32) | static_cast<std::uint64_t>(rd());
+                }
+                {
+                    Statement init_pub(db_, "INSERT OR IGNORE INTO pub_state(id,epoch_id,seq,evicted_max_seq) VALUES(1,?,0,0)");
+                    init_pub.integer(1, static_cast<std::int64_t>(seed_epoch));
+                    init_pub.step();
+                }
+                pub_epoch_id_ = static_cast<std::uint64_t>(number("SELECT epoch_id FROM pub_state WHERE id=1"));
                 clean_downloads();
                 // Budgets used to be seeded at 1 GiB, which nobody chose and which evicted the
                 // cache of whoever opened the root without a limit. Once, per index: lift it.
@@ -125,11 +165,34 @@ public:
         min_free_bytes_.store(bytes, std::memory_order_relaxed);
     }
 
+    const std::filesystem::path& root() const noexcept { return root_; }
+    std::filesystem::path db_path() const { return root_ / ".vc_reader_cache.sqlite3"; }
+    std::uint64_t pub_epoch_id() const noexcept { return pub_epoch_id_; }
+
+    bool contains_path(const std::string& path) const
+    {
+        const auto rel = utf8Path(path).lexically_relative(root_);
+        return !rel.empty() && !rel.is_absolute() && *rel.begin() != "..";
+    }
+
     // owned_file also registers non-Zarr payloads for startup reconciliation.
     // They share the same budget and atomic publication as numeric chunks.
     void write(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false,
                const std::function<void(const platform::FileStat&)>& after_publish = {},
                const std::function<void(const platform::FileStat&)>& before_rename = {})
+    {
+        std::function<void(const PublishInfo&)> wrapped;
+        if (after_publish)
+            wrapped = [&](const PublishInfo& info) { after_publish(info.stat); };
+        write_published(path, data, size, owned_file, wrapped, before_rename);
+    }
+
+    // Same as write(), delivering the atomic PublishInfo (FileStat, immediate post-rename
+    // timestamp, and SQLite monotonic publication sequence assigned in the same transaction
+    // as rename) to after_publish strictly outside DiskCache::mutex_ and SQLite COMMIT.
+    void write_published(const std::string& path, const std::uint8_t* data, std::size_t size, bool owned_file = false,
+                         const std::function<void(const PublishInfo&)>& after_publish = {},
+                         const std::function<void(const platform::FileStat&)>& before_rename = {})
     {
         check_path(path);
         if (!leaves_free_space(size))
@@ -138,7 +201,8 @@ public:
         // only serialize on the rename, accounting and eviction. Unpublished, it is unlinked.
         AtomicFile file(path);
         file.write(data, size);
-        platform::FileStat st{};
+        PublishInfo info{};
+        info.pub_epoch_id = pub_epoch_id_;
         bool have_stat = false;
         {
             std::lock_guard lock(mutex_);
@@ -147,7 +211,8 @@ public:
                 if (size > static_cast<std::uint64_t>(available))
                     return;  // A chunk larger than the budget is served without caching.
                 evict_to(available - static_cast<std::int64_t>(size));
-                have_stat = file.publish(false, after_publish ? &st : nullptr, before_rename);
+                have_stat = file.publish(false, &info.stat, before_rename, &info.rename_ns);
+                info.pub_seq = record_pub_locked(info.stat, have_stat);
                 record(path, static_cast<std::int64_t>(size));
                 if (owned_file) {
                     Statement owned(db_, "INSERT OR IGNORE INTO files(path) VALUES(?)");
@@ -157,7 +222,32 @@ public:
             });
         }
         if (after_publish && have_stat)
-            after_publish(st);
+            after_publish(info);
+    }
+
+    // Atomically publishes a zero-byte missing marker under this cache root, assigning a
+    // cross-process monotonic publication sequence in the same SQLite transaction without
+    // charging or evicting the chunk byte budget.
+    void write_missing(const std::string& path,
+                       const std::function<void(const PublishInfo&)>& after_publish = {},
+                       const std::function<void(const platform::FileStat&)>& before_rename = {})
+    {
+        check_path(path);
+        if (!leaves_free_space(0))
+            return;
+        AtomicFile file(path);
+        PublishInfo info{};
+        info.pub_epoch_id = pub_epoch_id_;
+        bool have_stat = false;
+        {
+            std::lock_guard lock(mutex_);
+            transaction([&] {
+                have_stat = file.publish(false, &info.stat, before_rename, &info.rename_ns);
+                info.pub_seq = record_pub_locked(info.stat, have_stat);
+            });
+        }
+        if (after_publish && have_stat)
+            after_publish(info);
     }
 
     std::int64_t max_bytes()
@@ -355,6 +445,41 @@ private:
         Statement s(db_, "UPDATE budget SET max_bytes=? WHERE id=1");
         s.integer(1, bytes);
         s.step();
+    }
+
+    static constexpr std::uint64_t kMaxPubLogEntries = 8192;
+
+    std::uint64_t record_pub_locked(const platform::FileStat& st, bool have_stat)
+    {
+        exec("UPDATE pub_state SET seq=seq+1 WHERE id=1");
+        const auto pub_seq = static_cast<std::uint64_t>(number("SELECT seq FROM pub_state WHERE id=1"));
+        if (have_stat && st.inode != 0) {
+            Statement ps(db_,
+                "INSERT INTO pub_inodes(device,inode,size,mtime_s,mtime_ns,ctime_s,ctime_ns,pub_seq) "
+                "VALUES(?,?,?,?,?,?,?,?) "
+                "ON CONFLICT(device,inode) DO UPDATE SET "
+                "size=excluded.size,mtime_s=excluded.mtime_s,mtime_ns=excluded.mtime_ns,"
+                "ctime_s=excluded.ctime_s,ctime_ns=excluded.ctime_ns,pub_seq=excluded.pub_seq");
+            ps.integer(1, static_cast<std::int64_t>(st.device));
+            ps.integer(2, static_cast<std::int64_t>(st.inode));
+            ps.integer(3, st.size);
+            ps.integer(4, st.modified.seconds);
+            ps.integer(5, st.modified.nanoseconds);
+            ps.integer(6, st.changed.seconds);
+            ps.integer(7, st.changed.nanoseconds);
+            ps.integer(8, static_cast<std::int64_t>(pub_seq));
+            ps.step();
+            if ((pub_seq & 255ULL) == 0 && pub_seq > kMaxPubLogEntries) {
+                const auto cutoff = pub_seq - kMaxPubLogEntries;
+                Statement del(db_, "DELETE FROM pub_inodes WHERE pub_seq <= ?");
+                del.integer(1, static_cast<std::int64_t>(cutoff));
+                del.step();
+                Statement wm(db_, "UPDATE pub_state SET evicted_max_seq=MAX(evicted_max_seq,?) WHERE id=1");
+                wm.integer(1, static_cast<std::int64_t>(cutoff));
+                wm.step();
+            }
+        }
+        return pub_seq;
     }
 
     void record(const std::string& path, std::int64_t size)
@@ -624,11 +749,190 @@ private:
 
     std::filesystem::path root_;
     sqlite3* db_ = nullptr;
+    std::uint64_t pub_epoch_id_ = 0;
     std::mutex mutex_;
     bool reconciled_ = false;
     std::atomic<std::int64_t> min_free_bytes_{0};
     std::map<std::string, std::shared_ptr<HttpClient>> clients_;
     std::atomic<bool> low_space_{false}, low_space_warned_{false};
+};
+
+// Lightweight, read-only, fork-safe SQLite WAL reader for cross-process DiskCache
+// publication state (`pub_state` and `pub_inodes`). Never creates database files,
+// never acquires SQLite write locks, and never contends with DiskCache::mutex_.
+class SqlitePubReader {
+public:
+    struct State {
+        bool valid = false;
+        std::uint64_t epoch_id = 0;
+        std::uint64_t seq = 0;
+        std::uint64_t evicted_max_seq = 0;
+    };
+
+    explicit SqlitePubReader(std::filesystem::path db_path) : db_path_(std::move(db_path)) {}
+    ~SqlitePubReader()
+    {
+        if (db_ && pid_ == platform::process_id()) {
+            close_locked();
+        }
+    }
+    SqlitePubReader(const SqlitePubReader&) = delete;
+    SqlitePubReader& operator=(const SqlitePubReader&) = delete;
+
+    State read_state()
+    {
+        std::lock_guard lock(mutex_);
+        if (!ensure_open_locked())
+            return {};
+        auto s = read_state_locked();
+        if (!s.valid) {
+            close_locked();
+            if (ensure_open_locked())
+                s = read_state_locked();
+        }
+        return s;
+    }
+
+    // Classifies `st` against a snapshot `(start_epoch, start_seq)`:
+    // - returns `true` if proven published after `start_seq`;
+    // - returns `false` if proven published at or before `start_seq`;
+    // - returns `std::nullopt` if SQLite is unavailable, epoch changed, or `st` is not in `pub_inodes`.
+    // Sets `out_unchanged = true` when `pub_state.seq == start_seq` (no SQLite writes since snapshot).
+    // Sets `out_evicted_after = true` when `pub_state.evicted_max_seq > start_seq`.
+    std::optional<bool> check_published_after(const platform::FileStat& st,
+                                              std::uint64_t start_epoch, std::uint64_t start_seq,
+                                              bool force_lookup,
+                                              bool& out_evicted_after, bool& out_unchanged)
+    {
+        out_evicted_after = false;
+        out_unchanged = false;
+        if (start_epoch == 0)
+            return std::nullopt;
+        std::lock_guard lock(mutex_);
+        if (!ensure_open_locked())
+            return std::nullopt;
+        auto cur = read_state_locked();
+        if (!cur.valid) {
+            close_locked();
+            if (!ensure_open_locked())
+                return std::nullopt;
+            cur = read_state_locked();
+        }
+        if (!cur.valid || cur.epoch_id != start_epoch)
+            return std::nullopt;
+        if (cur.seq == start_seq) {
+            out_unchanged = true;
+            if (!force_lookup)
+                return std::nullopt;
+        }
+        if (st.inode != 0 && stmt_lookup_) {
+            sqlite3_reset(stmt_lookup_);
+            sqlite3_clear_bindings(stmt_lookup_);
+            sqlite3_bind_int64(stmt_lookup_, 1, static_cast<std::int64_t>(st.device));
+            sqlite3_bind_int64(stmt_lookup_, 2, static_cast<std::int64_t>(st.inode));
+            const int rc = sqlite3_step(stmt_lookup_);
+            if (rc == SQLITE_ROW) {
+                const std::int64_t size = sqlite3_column_int64(stmt_lookup_, 0);
+                const std::int64_t ms = sqlite3_column_int64(stmt_lookup_, 1);
+                const std::int64_t mns = sqlite3_column_int64(stmt_lookup_, 2);
+                const std::int64_t cs = sqlite3_column_int64(stmt_lookup_, 3);
+                const std::int64_t cns = sqlite3_column_int64(stmt_lookup_, 4);
+                const std::uint64_t pseq = static_cast<std::uint64_t>(sqlite3_column_int64(stmt_lookup_, 5));
+                sqlite3_reset(stmt_lookup_);
+                if (size == st.size &&
+                    ms == st.modified.seconds && mns == st.modified.nanoseconds &&
+                    cs == st.changed.seconds && cns == st.changed.nanoseconds) {
+                    return pseq > start_seq;
+                }
+            } else {
+                sqlite3_reset(stmt_lookup_);
+            }
+        }
+        out_evicted_after = cur.evicted_max_seq > start_seq;
+        return std::nullopt;
+    }
+
+private:
+    void close_locked()
+    {
+        if (stmt_state_) { sqlite3_finalize(stmt_state_); stmt_state_ = nullptr; }
+        if (stmt_lookup_) { sqlite3_finalize(stmt_lookup_); stmt_lookup_ = nullptr; }
+        if (db_) { sqlite3_close(db_); db_ = nullptr; }
+    }
+
+    bool ensure_open_locked()
+    {
+        const long pid = platform::process_id();
+        if (db_ && pid_ != pid) {
+            // Abandon inherited sqlite3 handle in forked child without closing it.
+            db_ = nullptr;
+            stmt_state_ = nullptr;
+            stmt_lookup_ = nullptr;
+            pid_ = pid;
+        }
+        if (db_) {
+            if (!stmt_state_)
+                prepare_stmts_locked();
+            return stmt_state_ != nullptr;
+        }
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(db_path_, ec) || ec)
+            return false;
+        const std::string path_str = utf8String(db_path_);
+        if (sqlite3_open_v2(path_str.c_str(), &db_, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+            if (db_) { sqlite3_close(db_); db_ = nullptr; }
+            return false;
+        }
+        pid_ = pid;
+        sqlite3_busy_timeout(db_, 5000);
+        prepare_stmts_locked();
+        return stmt_state_ != nullptr;
+    }
+
+    void prepare_stmts_locked()
+    {
+        if (!db_)
+            return;
+        if (!stmt_state_) {
+            if (sqlite3_prepare_v2(db_, "SELECT epoch_id,seq,evicted_max_seq FROM pub_state WHERE id=1",
+                                   -1, &stmt_state_, nullptr) != SQLITE_OK) {
+                if (stmt_state_) { sqlite3_finalize(stmt_state_); stmt_state_ = nullptr; }
+                return;
+            }
+        }
+        if (!stmt_lookup_) {
+            if (sqlite3_prepare_v2(db_,
+                                   "SELECT size,mtime_s,mtime_ns,ctime_s,ctime_ns,pub_seq "
+                                   "FROM pub_inodes WHERE device=? AND inode=?",
+                                   -1, &stmt_lookup_, nullptr) != SQLITE_OK) {
+                if (stmt_lookup_) { sqlite3_finalize(stmt_lookup_); stmt_lookup_ = nullptr; }
+            }
+        }
+    }
+
+    State read_state_locked()
+    {
+        if (!stmt_state_)
+            return {};
+        sqlite3_reset(stmt_state_);
+        const int rc = sqlite3_step(stmt_state_);
+        State out{};
+        if (rc == SQLITE_ROW) {
+            out.valid = true;
+            out.epoch_id = static_cast<std::uint64_t>(sqlite3_column_int64(stmt_state_, 0));
+            out.seq = static_cast<std::uint64_t>(sqlite3_column_int64(stmt_state_, 1));
+            out.evicted_max_seq = static_cast<std::uint64_t>(sqlite3_column_int64(stmt_state_, 2));
+        }
+        sqlite3_reset(stmt_state_);
+        return out;
+    }
+
+    std::filesystem::path db_path_;
+    long pid_ = platform::process_id();
+    std::mutex mutex_;
+    sqlite3* db_ = nullptr;
+    sqlite3_stmt* stmt_state_ = nullptr;
+    sqlite3_stmt* stmt_lookup_ = nullptr;
 };
 
 }  // namespace vcr

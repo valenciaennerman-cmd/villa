@@ -61,17 +61,20 @@ observing `HTTP 412` on that same superseded index share the completed refresh),
 and any incompatible shard replacement after commitment raises rather than
 returning mixed-revision chunks or persisting contradictory offline cache
 entries. Pre-existing memory, write-behind, and disk cache entries already visible
-before the read begins remain trusted without remote revalidation, with reused
-`mmap` mappings checked in configured cache directory precedence order;
-compatible cache entries and missing markers that become visible during an
-active read—including across independent readers and processes sharing a cache
-directory—remain usable after post-rename file-identity (`device`, `inode`,
-`size`, `mtime`, `ctime`) and content-digest provenance verification against
-the exact open file descriptor or memory entry via a bounded per-layer
-provenance store (storing SHA-256 shard identities without query credentials,
-honoring the disk cache free-space floor, and closing inherited lock
-descriptors on fork), while incompatible or unprovenanced post-snapshot
-publications cannot bypass the read's shard revision check. Full byte-level
+before the read begins remain trusted without remote revalidation—even when
+their provenance callbacks are still pending or complete after the read
+snapshot—with reused `mmap` mappings checked in configured cache directory
+precedence order; compatible cache entries and missing markers that become
+visible during an active read—including across independent readers and
+processes sharing a cache directory—remain usable after post-rename
+file-identity (`device`, `inode`, `size`, `mtime`, `ctime`) and content-digest
+provenance verification against the exact open file descriptor or memory entry
+via monotonic publication ordering and a bounded per-layer provenance store
+(storing SHA-256 shard identities without query credentials, preserving
+surviving-file records across out-of-order callbacks, honoring the disk cache
+free-space floor, and closing inherited lock descriptors on fork), while
+incompatible or unprovenanced post-snapshot publications cannot bypass the
+read's shard revision check. Full byte-level
 revision consistency across ranges and windows requires strong ETags (enforced
 via `If-Match`); when a server provides only a weak ETag or omits `ETag`, the
 reader disables range merging and cross-visit index retention, checks `ETag`

@@ -131,7 +131,8 @@ void replace_file(const std::filesystem::path& from, const std::filesystem::path
     }
 }
 
-int fstat(int fd, FileStat& out)
+namespace {
+bool fill_stat_from_handle(HANDLE handle, FileStat& out)
 {
     auto filetime_to_unix = [](std::int64_t ticks) -> FileTime {
         constexpr std::int64_t kEpochTicks = 116444736000000000LL;
@@ -145,36 +146,42 @@ int fstat(int fd, FileStat& out)
         }
         return {sec, rem * 100};
     };
-    const HANDLE handle = os_handle(fd);
     BY_HANDLE_FILE_INFORMATION info{};
-    if (handle != INVALID_HANDLE_VALUE && ::GetFileInformationByHandle(handle, &info)) {
-        out.size = (static_cast<std::int64_t>(info.nFileSizeHigh) << 32) |
-                   static_cast<std::int64_t>(info.nFileSizeLow);
-        out.directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        out.regular = !out.directory && ::GetFileType(handle) == FILE_TYPE_DISK;
-        out.device = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
-        out.inode = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
-                    static_cast<std::uint64_t>(info.nFileIndexLow);
-        bool have_basic = false;
+    if (handle == INVALID_HANDLE_VALUE || !::GetFileInformationByHandle(handle, &info))
+        return false;
+    out.size = (static_cast<std::int64_t>(info.nFileSizeHigh) << 32) |
+               static_cast<std::int64_t>(info.nFileSizeLow);
+    out.directory = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    out.regular = !out.directory && ::GetFileType(handle) == FILE_TYPE_DISK;
+    out.device = static_cast<std::uint64_t>(info.dwVolumeSerialNumber);
+    out.inode = (static_cast<std::uint64_t>(info.nFileIndexHigh) << 32) |
+                static_cast<std::uint64_t>(info.nFileIndexLow);
+    bool have_basic = false;
 #if !defined(_WIN32_WINNT) || _WIN32_WINNT >= 0x0600
-        FILE_BASIC_INFO basic{};
-        if (::GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
-            out.modified = filetime_to_unix(basic.LastWriteTime.QuadPart);
-            const std::int64_t chg = basic.ChangeTime.QuadPart != 0
-                ? basic.ChangeTime.QuadPart
-                : basic.LastWriteTime.QuadPart;
-            out.changed = filetime_to_unix(chg);
-            have_basic = true;
-        }
-#endif
-        if (!have_basic) {
-            const std::int64_t wt = (static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
-                                    static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
-            out.modified = filetime_to_unix(wt);
-            out.changed = out.modified;
-        }
-        return 0;
+    FILE_BASIC_INFO basic{};
+    if (::GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
+        out.modified = filetime_to_unix(basic.LastWriteTime.QuadPart);
+        const std::int64_t chg = basic.ChangeTime.QuadPart != 0
+            ? basic.ChangeTime.QuadPart
+            : basic.LastWriteTime.QuadPart;
+        out.changed = filetime_to_unix(chg);
+        have_basic = true;
     }
+#endif
+    if (!have_basic) {
+        const std::int64_t wt = (static_cast<std::int64_t>(info.ftLastWriteTime.dwHighDateTime) << 32) |
+                                static_cast<std::int64_t>(info.ftLastWriteTime.dwLowDateTime);
+        out.modified = filetime_to_unix(wt);
+        out.changed = out.modified;
+    }
+    return true;
+}
+}  // namespace
+
+int fstat(int fd, FileStat& out)
+{
+    if (fill_stat_from_handle(os_handle(fd), out))
+        return 0;
     struct _stat64 st{};
     if (::_fstat64(fd, &st) != 0) return -1;
     out.size = static_cast<std::int64_t>(st.st_size);
@@ -184,6 +191,24 @@ int fstat(int fd, FileStat& out)
     out.inode = static_cast<std::uint64_t>(st.st_ino);
     out.modified = {static_cast<std::int64_t>(st.st_mtime), 0};
     out.changed = {static_cast<std::int64_t>(st.st_ctime), 0};
+    return 0;
+}
+
+int stat_path(const std::filesystem::path& path, FileStat& out)
+{
+    const HANDLE handle = ::CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, kShareAll, nullptr,
+                                        OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        errno = errno_from(::GetLastError());
+        return -1;
+    }
+    const bool ok = fill_stat_from_handle(handle, out);
+    const DWORD error = ok ? ERROR_SUCCESS : ::GetLastError();
+    ::CloseHandle(handle);
+    if (!ok) {
+        errno = errno_from(error);
+        return -1;
+    }
     return 0;
 }
 

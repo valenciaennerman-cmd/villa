@@ -32,11 +32,9 @@
 
 namespace vcr {
 
-inline std::int64_t current_realtime_ns() noexcept
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count();
-}
+inline bool disk_entry_published_after(const std::string& layer_root, const platform::FileStat& st,
+                                       const std::string& shard_path, const std::string& chunk_key,
+                                       bool is_missing, const DiskVisibilitySnapshot& snap);
 
 inline bool disk_entry_published_after(const std::string& layer_root, const platform::FileStat& st,
                                        const std::string& shard_path, const std::string& chunk_key,
@@ -51,6 +49,15 @@ struct DiskSourceInfo {
     std::string shard_path;
     std::string chunk_key;
     platform::FileStat stat{};
+
+    bool preexisting_for(const DiskVisibilitySnapshot& snap) const
+    {
+        if (!valid)
+            return false;
+        if (is_local_array)
+            return true;
+        return !disk_entry_published_after(layer_root, stat, shard_path, chunk_key, is_missing, snap);
+    }
 
     bool preexisting_for(std::uint64_t disk_start_seq, std::int64_t start_realtime_ns) const
     {
@@ -70,6 +77,20 @@ struct ChannelProvenance {
     const void* wb_source = nullptr;
     bool from_unprovenanced_cache = false;
     DiskSourceInfo disk_source{};
+
+    bool preexisting_for(std::uint64_t mem_start_seq, std::uint64_t wb_start_gen,
+                         const DiskVisibilitySnapshot& disk_snap,
+                         const MemoryCache* load_cache, const MemoryCache* caller_cache,
+                         const void* caller_wb) const
+    {
+        if (cache_seq != 0 && caller_cache && load_cache == caller_cache)
+            return cache_seq <= mem_start_seq;
+        if (wb_gen != 0 && caller_wb && wb_source == caller_wb)
+            return wb_gen <= wb_start_gen;
+        if (disk_source.valid)
+            return disk_source.preexisting_for(disk_snap);
+        return false;
+    }
 
     bool preexisting_for(std::uint64_t mem_start_seq, std::uint64_t wb_start_gen,
                          std::uint64_t disk_start_seq, std::int64_t start_realtime_ns,
@@ -101,6 +122,19 @@ struct ChunkLoad {
     // True when this load was fulfilled from an unprovenanced cache entry (e.g. an external
     // disk file without matching provenance) rather than a remote shard or provenanced entry.
     bool from_unprovenanced_cache=false;
+
+    bool preexisting_for(std::uint64_t mem_start_seq, std::uint64_t wb_start_gen,
+                         const DiskVisibilitySnapshot& disk_snap,
+                         const MemoryCache* caller_cache, const void* caller_wb) const
+    {
+        if (cache_seq != 0 && caller_cache && cache.get() == caller_cache)
+            return cache_seq <= mem_start_seq;
+        if (wb_gen != 0 && caller_wb && wb_source == caller_wb)
+            return wb_gen <= wb_start_gen;
+        if (disk_source.valid)
+            return disk_source.preexisting_for(disk_snap);
+        return false;
+    }
 
     bool preexisting_for(std::uint64_t mem_start_seq, std::uint64_t wb_start_gen,
                          std::uint64_t disk_start_seq, std::int64_t start_realtime_ns,
@@ -218,17 +252,29 @@ class VCR_PROCESS_SHARED DiskProvenanceRegistry {
         ProvenancePtr provenance;
         std::uint64_t publish_seq = 0;
         std::int64_t published_ns = 0;
+        std::uint64_t pub_epoch_id = 0;
+        std::uint64_t pub_seq = 0;
     };
+public:
     struct FileId {
         std::uint64_t device = 0;
         std::uint64_t inode = 0;
         bool operator==(const FileId&) const noexcept = default;
     };
+    struct ReadSnapshotData {
+        std::uint64_t disk_start_seq = 0;
+        std::vector<std::pair<std::string, FileId>> active_inflight;
+    };
+private:
     struct FileIdHash {
         std::size_t operator()(const FileId& id) const noexcept
         {
             return static_cast<std::size_t>(fmix64(id.device ^ (id.inode * 0x9e3779b97f4a7c15ULL)));
         }
+    };
+    struct InflightRename {
+        std::string target_path;
+        std::size_t count = 1;
     };
     static constexpr std::size_t kMaxEntries = 8192;
 
@@ -258,10 +304,10 @@ class VCR_PROCESS_SHARED DiskProvenanceRegistry {
         auto it = inflight_inodes_.find(id);
         if (it == inflight_inodes_.end())
             return;
-        if (it->second <= 1)
+        if (it->second.count <= 1)
             inflight_inodes_.erase(it);
         else
-            --it->second;
+            --it->second.count;
     }
 
     long pid_ = platform::process_id();
@@ -269,7 +315,7 @@ class VCR_PROCESS_SHARED DiskProvenanceRegistry {
     std::mutex mutex_;
     Lru<Entry> entries_{kMaxEntries};
     std::uint64_t evicted_max_publish_seq_ = 0;
-    std::unordered_map<FileId, std::size_t, FileIdHash> inflight_inodes_;
+    std::unordered_map<FileId, InflightRename, FileIdHash> inflight_inodes_;
 
 public:
     VCR_PROCESS_SHARED static DiskProvenanceRegistry& instance()
@@ -295,9 +341,27 @@ public:
         return publish_seq_.load(std::memory_order_acquire);
     }
 
-    // Tracks one in-flight atomic rename by the temporary file's exact `(device, inode)`.
-    // Armed immediately before `replace_file` and disarmed atomically with L1 insertion
-    // (or on destruction if publication throws/aborts).
+    // Atomically snapshots the monotonic publish sequence and the currently active
+    // in-flight rename table so init_read_session() can probe their targets outside mutex_
+    // and prove whether any in-flight rename was already visible on disk at read start.
+    ReadSnapshotData snapshot_for_read()
+    {
+        ReadSnapshotData out;
+        std::lock_guard lock(mutex_);
+        out.disk_start_seq = publish_seq_.load(std::memory_order_acquire);
+        if (!inflight_inodes_.empty()) {
+            out.active_inflight.reserve(inflight_inodes_.size());
+            for (const auto& [id, info] : inflight_inodes_) {
+                if (!info.target_path.empty())
+                    out.active_inflight.emplace_back(info.target_path, id);
+            }
+        }
+        return out;
+    }
+
+    // Tracks one in-flight atomic rename by the temporary file's exact `(device, inode)`
+    // and destination path. Armed immediately before `replace_file` and disarmed atomically
+    // with L1 insertion (or on destruction if publication throws/aborts).
     class InflightRenameGuard {
         friend class DiskProvenanceRegistry;
         DiskProvenanceRegistry* reg_ = nullptr;
@@ -310,7 +374,7 @@ public:
         InflightRenameGuard& operator=(const InflightRenameGuard&) = delete;
         ~InflightRenameGuard() { disarm(); }
 
-        void arm(const platform::FileStat& pre_stat)
+        void arm(std::string target_path, const platform::FileStat& pre_stat)
         {
             disarm();
             if (pre_stat.inode == 0)
@@ -318,8 +382,20 @@ public:
             reg_ = &instance();
             file_id_ = FileId{pre_stat.device, pre_stat.inode};
             std::lock_guard lock(reg_->mutex_);
-            ++reg_->inflight_inodes_[file_id_];
+            auto it = reg_->inflight_inodes_.find(file_id_);
+            if (it == reg_->inflight_inodes_.end()) {
+                reg_->inflight_inodes_.emplace(file_id_, InflightRename{std::move(target_path), 1});
+            } else {
+                if (!target_path.empty())
+                    it->second.target_path = std::move(target_path);
+                ++it->second.count;
+            }
             armed_ = true;
+        }
+
+        void arm(const platform::FileStat& pre_stat)
+        {
+            arm(std::string{}, pre_stat);
         }
 
         void disarm()
@@ -338,7 +414,8 @@ public:
                 bool has_content_hash = false, ContentDigest content_hash = {0, 0},
                 std::uint64_t publish_seq = 0, std::int64_t published_ns = 0,
                 bool from_l2_promotion = false,
-                InflightRenameGuard* disarm_guard = nullptr)
+                InflightRenameGuard* disarm_guard = nullptr,
+                std::uint64_t pub_epoch_id = 0, std::uint64_t pub_seq = 0)
     {
         if (!provenance || !provenance->valid) {
             if (disarm_guard)
@@ -347,6 +424,22 @@ public:
         }
         auto key = make_key(st.device, st.inode, shard_path, chunk_key, is_missing);
         std::lock_guard lock(mutex_);
+        const auto disarm_locked = [&]() {
+            if (disarm_guard && disarm_guard->armed_ && disarm_guard->reg_ == this) {
+                disarm_inflight_locked(disarm_guard->file_id_);
+                disarm_guard->armed_ = false;
+                disarm_guard->reg_ = nullptr;
+            }
+        };
+        if (st.inode == 0) {
+            if (const auto* existing = entries_.peek(key)) {
+                if (pub_epoch_id != 0 && existing->pub_epoch_id == pub_epoch_id &&
+                    pub_seq != 0 && existing->pub_seq > pub_seq) {
+                    disarm_locked();
+                    return;
+                }
+            }
+        }
         if (!from_l2_promotion) {
             if (publish_seq == 0)
                 publish_seq = next_publish_seq();
@@ -361,12 +454,8 @@ public:
         entries_.put(key, Entry{st.device, st.inode, st.size, st.modified, st.changed,
                                 std::move(shard_path), std::move(chunk_key), is_missing,
                                 has_content_hash, content_hash, std::move(provenance),
-                                publish_seq, published_ns}, 1);
-        if (disarm_guard && disarm_guard->armed_ && disarm_guard->reg_ == this) {
-            disarm_inflight_locked(disarm_guard->file_id_);
-            disarm_guard->armed_ = false;
-            disarm_guard->reg_ = nullptr;
-        }
+                                publish_seq, published_ns, pub_epoch_id, pub_seq}, 1);
+        disarm_locked();
     }
 
     ProvenancePtr lookup(const platform::FileStat& st, const std::string& shard_path,
@@ -400,7 +489,9 @@ public:
                                         const std::string& shard_path, const std::string& chunk_key,
                                         bool is_missing, std::uint64_t disk_start_seq,
                                         std::int64_t start_realtime_ns,
-                                        bool* out_evicted_after = nullptr)
+                                        bool* out_evicted_after = nullptr,
+                                        std::uint64_t sqlite_epoch_id = 0,
+                                        std::uint64_t sqlite_start_seq = 0)
     {
         const auto key = make_key(st.device, st.inode, shard_path, chunk_key, is_missing);
         std::lock_guard lock(mutex_);
@@ -428,6 +519,9 @@ public:
         }
         if (rec->publish_seq != 0)
             return rec->publish_seq > disk_start_seq;
+        if (rec->pub_epoch_id != 0 && sqlite_epoch_id != 0 &&
+            rec->pub_epoch_id == sqlite_epoch_id && rec->pub_seq != 0)
+            return rec->pub_seq > sqlite_start_seq;
         if (rec->published_ns != 0)
             return rec->published_ns > start_realtime_ns;
         return false;
@@ -437,9 +531,10 @@ public:
 // Bounded cross-process L2 provenance store under <layer_root>/.vc_reader_prov/.
 // Stores up to kBuckets * kMaxBucketEntries entries in fixed-count hash bucket files
 // published via AtomicFile under a fork-safe per-bucket lock; reads are lock-free and
-// integrity-checked. Format V3 stores only the SHA-256 `shard_id` (never raw URLs or
-// query credentials); older V1/V2 bucket files are invalidated on read and replaced on
-// the next write to that bucket.
+// integrity-checked. Format V3 (with sub-version tag) stores only the SHA-256 `shard_id`
+// (never raw URLs or query credentials) plus cross-process SQLite `(pub_epoch_id, pub_seq)`
+// publication ordering; older V1/V2/legacy bucket files are invalidated on read and
+// replaced on the next write to that bucket.
 class VCR_PROCESS_SHARED DiskProvenanceStore {
     static constexpr std::size_t kBuckets = 256;
     static constexpr std::size_t kMaxBucketEntries = 128;
@@ -447,6 +542,7 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
     static constexpr std::size_t kMaxBucketBytes = std::size_t(2) << 20;
     static constexpr std::size_t kHeaderBytes = 8 + 4 + 16;
     static constexpr char kMagicV3[8] = {'V', 'C', 'R', 'P', 'R', 'O', 'V', '3'};
+    static constexpr std::uint32_t kFormatSubVersion = 0x56330002u;
 
     struct Record {
         std::uint64_t device = 0;
@@ -457,6 +553,8 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
         std::uint64_t total = 0;
         std::uint64_t index_hash = 0;
         std::int64_t published_ns = 0;
+        std::uint64_t pub_epoch_id = 0;
+        std::uint64_t pub_seq = 0;
         ContentDigest content_hash{0, 0};
         ShardId shard_id{};
         bool is_missing = false;
@@ -639,18 +737,23 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
     }
 
     static bool read_bucket_file(const std::filesystem::path& path, std::vector<Record>& records,
-                                 std::int64_t& evicted_max_published_ns)
+                                 std::int64_t& evicted_max_published_ns,
+                                 std::uint64_t& evicted_max_pub_epoch,
+                                 std::uint64_t& evicted_max_pub_seq)
     {
         records.clear();
         evicted_max_published_ns = 0;
+        evicted_max_pub_epoch = 0;
+        evicted_max_pub_seq = 0;
         const int fd = platform::open_file(path, O_RDONLY);
         if (fd < 0)
             return false;
         std::vector<std::uint8_t> raw;
         bool ok = false;
         platform::FileStat st{};
+        constexpr std::size_t kWatermarksBytes = sizeof(std::uint32_t) + sizeof(std::int64_t) + 2 * sizeof(std::uint64_t);
         if (platform::fstat(fd, st) == 0 && st.regular &&
-            st.size >= static_cast<std::int64_t>(kHeaderBytes + sizeof(std::int64_t)) &&
+            st.size >= static_cast<std::int64_t>(kHeaderBytes + kWatermarksBytes) &&
             static_cast<std::size_t>(st.size) <= kMaxBucketBytes) {
             raw.resize(static_cast<std::size_t>(st.size));
             std::size_t got = 0;
@@ -678,8 +781,16 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
             return false;
         const std::uint8_t* cur = raw.data() + kHeaderBytes;
         const std::uint8_t* end = raw.data() + raw.size();
-        if (!read_pod(cur, end, evicted_max_published_ns))
+        std::uint32_t sub_ver = 0;
+        if (!read_pod(cur, end, sub_ver) || sub_ver != kFormatSubVersion ||
+            !read_pod(cur, end, evicted_max_published_ns) ||
+            !read_pod(cur, end, evicted_max_pub_epoch) ||
+            !read_pod(cur, end, evicted_max_pub_seq)) {
+            evicted_max_published_ns = 0;
+            evicted_max_pub_epoch = 0;
+            evicted_max_pub_seq = 0;
             return false;
+        }
         records.reserve(count);
         for (std::uint32_t i = 0; i < count; ++i) {
             Record rec;
@@ -694,6 +805,8 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
                 !read_pod(cur, end, rec.total) ||
                 !read_pod(cur, end, rec.index_hash) ||
                 !read_pod(cur, end, rec.published_ns) ||
+                !read_pod(cur, end, rec.pub_epoch_id) ||
+                !read_pod(cur, end, rec.pub_seq) ||
                 !read_pod(cur, end, rec.content_hash[0]) ||
                 !read_pod(cur, end, rec.content_hash[1]) ||
                 !read_pod(cur, end, flags) ||
@@ -703,6 +816,8 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
                 !read_str(cur, end, rec.modified_hdr)) {
                 records.clear();
                 evicted_max_published_ns = 0;
+                evicted_max_pub_epoch = 0;
+                evicted_max_pub_seq = 0;
                 return false;
             }
             rec.is_missing = (flags & 1u) != 0;
@@ -714,14 +829,19 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
     }
 
     static std::vector<std::uint8_t> serialize_bucket(const std::vector<Record>& records,
-                                                      std::int64_t evicted_max_published_ns)
+                                                      std::int64_t evicted_max_published_ns,
+                                                      std::uint64_t evicted_max_pub_epoch,
+                                                      std::uint64_t evicted_max_pub_seq)
     {
         std::vector<std::uint8_t> out;
         out.resize(kHeaderBytes);
         std::memcpy(out.data(), kMagicV3, 8);
         const std::uint32_t count = static_cast<std::uint32_t>(records.size());
         std::memcpy(out.data() + 8, &count, 4);
+        append_pod(out, kFormatSubVersion);
         append_pod(out, evicted_max_published_ns);
+        append_pod(out, evicted_max_pub_epoch);
+        append_pod(out, evicted_max_pub_seq);
         for (const auto& rec : records) {
             const std::uint8_t flags = static_cast<std::uint8_t>(
                 (rec.is_missing ? 1u : 0u) |
@@ -737,6 +857,8 @@ class VCR_PROCESS_SHARED DiskProvenanceStore {
             append_pod(out, rec.total);
             append_pod(out, rec.index_hash);
             append_pod(out, rec.published_ns);
+            append_pod(out, rec.pub_epoch_id);
+            append_pod(out, rec.pub_seq);
             append_pod(out, rec.content_hash[0]);
             append_pod(out, rec.content_hash[1]);
             append_pod(out, flags);
@@ -756,6 +878,10 @@ public:
         ProvenancePtr provenance;
         std::int64_t published_ns = 0;
         std::int64_t bucket_evicted_max_published_ns = 0;
+        std::uint64_t pub_epoch_id = 0;
+        std::uint64_t pub_seq = 0;
+        std::uint64_t bucket_evicted_max_pub_epoch = 0;
+        std::uint64_t bucket_evicted_max_pub_seq = 0;
     };
 
     static void record(const std::string& layer_root, const platform::FileStat& st,
@@ -763,7 +889,9 @@ public:
                        bool is_missing, const ProvenancePtr& provenance,
                        bool has_content_hash, ContentDigest content_hash,
                        std::int64_t published_ns = 0,
-                       const std::function<bool(std::size_t)>& free_space_ok = {})
+                       const std::function<bool(std::size_t)>& free_space_ok = {},
+                       const std::string& target_path = {},
+                       std::uint64_t pub_epoch_id = 0, std::uint64_t pub_seq = 0)
     {
         if (layer_root.empty() || shard_path.empty() || !provenance || !provenance->valid)
             return;
@@ -773,9 +901,17 @@ public:
         if (published_ns == 0)
             published_ns = current_realtime_ns();
         try {
+            // Fast pre-check before touching `.vc_reader_prov/` or lock files:
+            // if the published file has already been superseded or unlinked, skip immediately.
+            if (!target_path.empty()) {
+                platform::FileStat pre_live{};
+                if (platform::stat_path(utf8Path(target_path), pre_live) != 0 ||
+                    !pre_live.regular || !platform::same_file_stat(pre_live, st))
+                    return;
+            }
             // Honor the disk free-space floor BEFORE creating `.vc_reader_prov/` or lock files.
             const std::size_t min_bucket_bytes =
-                kHeaderBytes + sizeof(std::int64_t) + 128 +
+                kHeaderBytes + sizeof(std::uint32_t) + sizeof(std::int64_t) + 2 * sizeof(std::uint64_t) + 144 +
                 chunk_key.size() + provenance->etag.size() + provenance->modified.size();
             if (free_space_ok && !free_space_ok(min_bucket_bytes))
                 return;
@@ -832,10 +968,30 @@ public:
                 if (errno == EINTR) continue;
                 return;
             }
+            // Authoritative surviving-file validation synchronized under the per-bucket lock:
+            // a delayed callback must never erase or overwrite a newer surviving file's record.
+            if (!target_path.empty()) {
+                platform::FileStat live_st{};
+                if (platform::stat_path(utf8Path(target_path), live_st) != 0 ||
+                    !live_st.regular || !platform::same_file_stat(live_st, st))
+                    return;
+            }
             const auto bin_path = dir / bucket_name(bucket, "bin");
             std::vector<Record> records;
             std::int64_t evicted_max_published_ns = 0;
-            read_bucket_file(bin_path, records, evicted_max_published_ns);
+            std::uint64_t evicted_max_pub_epoch = 0;
+            std::uint64_t evicted_max_pub_seq = 0;
+            read_bucket_file(bin_path, records, evicted_max_published_ns,
+                             evicted_max_pub_epoch, evicted_max_pub_seq);
+            // Monotonic secondary guard: never replace a record carrying a strictly newer
+            // publication sequence in the same SQLite epoch.
+            for (const auto& r : records) {
+                if (r.is_missing == is_missing && r.chunk_key == chunk_key && r.shard_id == shard_id) {
+                    if (pub_epoch_id != 0 && r.pub_epoch_id == pub_epoch_id &&
+                        pub_seq != 0 && r.pub_seq > pub_seq)
+                        return;
+                }
+            }
             std::erase_if(records, [&](const Record& r) {
                 return r.is_missing == is_missing && r.chunk_key == chunk_key && r.shard_id == shard_id;
             });
@@ -848,6 +1004,8 @@ public:
             next.total = provenance->total;
             next.index_hash = provenance->index_hash;
             next.published_ns = published_ns;
+            next.pub_epoch_id = pub_epoch_id;
+            next.pub_seq = pub_seq;
             next.content_hash = content_hash;
             next.shard_id = shard_id;
             next.is_missing = is_missing;
@@ -862,10 +1020,21 @@ public:
                 for (std::size_t i = 0; i < drop; ++i) {
                     if (records[i].published_ns > evicted_max_published_ns)
                         evicted_max_published_ns = records[i].published_ns;
+                    if (records[i].pub_epoch_id != 0 && records[i].pub_seq != 0) {
+                        if (evicted_max_pub_epoch == 0 || evicted_max_pub_epoch == records[i].pub_epoch_id) {
+                            evicted_max_pub_epoch = records[i].pub_epoch_id;
+                            if (records[i].pub_seq > evicted_max_pub_seq)
+                                evicted_max_pub_seq = records[i].pub_seq;
+                        } else if (pub_epoch_id != 0 && records[i].pub_epoch_id == pub_epoch_id) {
+                            evicted_max_pub_epoch = records[i].pub_epoch_id;
+                            evicted_max_pub_seq = records[i].pub_seq;
+                        }
+                    }
                 }
                 records.erase(records.begin(), records.begin() + static_cast<std::ptrdiff_t>(drop));
             }
-            const auto bytes = serialize_bucket(records, evicted_max_published_ns);
+            const auto bytes = serialize_bucket(records, evicted_max_published_ns,
+                                                evicted_max_pub_epoch, evicted_max_pub_seq);
             // Atomic replacement stages `bytes.size()` in a temporary file while the existing
             // bucket (if any) remains on disk, so verify the full temporary size before writing.
             if (free_space_ok && !free_space_ok(bytes.size()))
@@ -894,7 +1063,10 @@ public:
             const auto bin_path = utf8Path(layer_root) / ".vc_reader_prov" / bucket_name(bucket, "bin");
             std::vector<Record> records;
             std::int64_t evicted_max_published_ns = 0;
-            if (!read_bucket_file(bin_path, records, evicted_max_published_ns))
+            std::uint64_t evicted_max_pub_epoch = 0;
+            std::uint64_t evicted_max_pub_seq = 0;
+            if (!read_bucket_file(bin_path, records, evicted_max_published_ns,
+                                  evicted_max_pub_epoch, evicted_max_pub_seq))
                 return {};
             for (auto it = records.rbegin(); it != records.rend(); ++it) {
                 const auto& rec = *it;
@@ -919,9 +1091,11 @@ public:
                 p->modified = rec.modified_hdr;
                 p->total = rec.total;
                 p->index_hash = rec.index_hash;
-                return {std::move(p), rec.published_ns, evicted_max_published_ns};
+                return {std::move(p), rec.published_ns, evicted_max_published_ns,
+                        rec.pub_epoch_id, rec.pub_seq,
+                        evicted_max_pub_epoch, evicted_max_pub_seq};
             }
-            return {{}, 0, evicted_max_published_ns};
+            return {{}, 0, evicted_max_published_ns, 0, 0, evicted_max_pub_epoch, evicted_max_pub_seq};
         } catch (...) {
         }
         return {};
@@ -935,7 +1109,8 @@ public:
     }
 };
 
-inline void record_disk_provenance(const std::string& layer_root, const platform::FileStat& st,
+inline void record_disk_provenance(const std::string& layer_root, const std::string& target_path,
+                                   const PublishInfo& info,
                                    const std::string& shard_path, const std::string& chunk_key,
                                    bool is_missing, const ProvenancePtr& provenance,
                                    bool has_content_hash, ContentDigest content_hash,
@@ -947,13 +1122,28 @@ inline void record_disk_provenance(const std::string& layer_root, const platform
             disarm_guard->disarm();
         return;
     }
-    const std::int64_t now_ns = current_realtime_ns();
+    const std::int64_t pub_ns = info.rename_ns != 0 ? info.rename_ns : current_realtime_ns();
     DiskProvenanceRegistry::instance().record(
-        st, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
-        /*publish_seq=*/0, now_ns, /*from_l2_promotion=*/false, disarm_guard);
+        info.stat, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
+        /*publish_seq=*/0, pub_ns, /*from_l2_promotion=*/false, disarm_guard,
+        info.pub_epoch_id, info.pub_seq);
     DiskProvenanceStore::record(
-        layer_root, st, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
-        now_ns, free_space_ok);
+        layer_root, info.stat, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
+        pub_ns, free_space_ok, target_path, info.pub_epoch_id, info.pub_seq);
+}
+
+inline void record_disk_provenance(const std::string& layer_root, const platform::FileStat& st,
+                                   const std::string& shard_path, const std::string& chunk_key,
+                                   bool is_missing, const ProvenancePtr& provenance,
+                                   bool has_content_hash, ContentDigest content_hash,
+                                   const std::function<bool(std::size_t)>& free_space_ok = {},
+                                   DiskProvenanceRegistry::InflightRenameGuard* disarm_guard = nullptr)
+{
+    PublishInfo info{};
+    info.stat = st;
+    info.rename_ns = current_realtime_ns();
+    record_disk_provenance(layer_root, std::string{}, info, shard_path, chunk_key, is_missing,
+                           provenance, has_content_hash, content_hash, free_space_ok, disarm_guard);
 }
 
 inline ProvenancePtr lookup_disk_provenance(const std::string& layer_root, const platform::FileStat& st,
@@ -969,9 +1159,84 @@ inline ProvenancePtr lookup_disk_provenance(const std::string& layer_root, const
         DiskProvenanceRegistry::instance().record(
             st, shard_path, chunk_key, is_missing, hit.provenance, content_hash != nullptr,
             content_hash ? *content_hash : ContentDigest{0, 0},
-            /*publish_seq=*/0, hit.published_ns, /*from_l2_promotion=*/true);
+            /*publish_seq=*/0, hit.published_ns, /*from_l2_promotion=*/true,
+            /*disarm_guard=*/nullptr, hit.pub_epoch_id, hit.pub_seq);
     }
     return hit.provenance;
+}
+
+inline bool disk_entry_published_after(const std::string& layer_root, const platform::FileStat& st,
+                                       const std::string& shard_path, const std::string& chunk_key,
+                                       bool is_missing, const DiskVisibilitySnapshot& snap)
+{
+    // 1. Same-process in-flight rename already visible on disk at read snapshot (B18-A).
+    if (snap.was_preexisting_inflight(st))
+        return false;
+
+    const auto* layer_snap = snap.find_layer(layer_root);
+    const std::uint64_t sqlite_epoch = (layer_snap && layer_snap->has_sqlite) ? layer_snap->sqlite_epoch_id : 0;
+    const std::uint64_t sqlite_start_seq = (layer_snap && layer_snap->has_sqlite) ? layer_snap->sqlite_start_seq : 0;
+
+    // 2. Same-process L1 registry (active in-flight renames not visible at snapshot + monotonic publish_seq_).
+    auto& reg = DiskProvenanceRegistry::instance();
+    bool l1_evicted_after = false;
+    if (auto in_mem = reg.published_after(st, shard_path, chunk_key, is_missing,
+                                          snap.disk_start_seq, snap.start_realtime_ns,
+                                          &l1_evicted_after, sqlite_epoch, sqlite_start_seq))
+        return *in_mem;
+
+    // 3. Cross-process SQLite monotonic publication log (clock- and callback-delay-independent: B18-B & B12).
+    const std::int64_t changed_ns = st.changed.seconds * 1000000000LL + st.changed.nanoseconds;
+    const bool ctime_after = changed_ns > snap.start_realtime_ns;
+    bool sqlite_evicted_after = false;
+    bool sqlite_unchanged = false;
+    if (layer_snap && layer_snap->has_sqlite && layer_snap->check_sqlite) {
+        if (auto sq = layer_snap->check_sqlite(st, sqlite_epoch, sqlite_start_seq,
+                                               /*force_lookup=*/ctime_after,
+                                               sqlite_evicted_after, sqlite_unchanged))
+            return *sq;
+    }
+
+    // 4. Filesystem ctime strictly after read start (unless overridden by SQLite pub_seq in step 3 or L2 pub_seq).
+    if (ctime_after) {
+        if (sqlite_epoch != 0 && !shard_path.empty()) {
+            const auto hit = DiskProvenanceStore::lookup_with_time(
+                layer_root, st, shard_path, chunk_key, is_missing, nullptr, /*stat_only_time_check=*/true);
+            if (hit.provenance && hit.provenance->valid &&
+                hit.pub_epoch_id == sqlite_epoch && hit.pub_seq != 0)
+                return hit.pub_seq > sqlite_start_seq;
+        }
+        return true;
+    }
+
+    // 5. Coarse-clock and eviction disambiguation via L2 VCRPROV3 (sub-version 2):
+    //    - Records from the same SQLite epoch decide strictly by (pub_seq > sqlite_start_seq).
+    //    - Non-SQLite records decide by rename_ns (captured immediately after replace_file, not callback time).
+    //    - Post-snapshot eviction from L1, SQLite pub_inodes, or L2 bucket fails closed.
+    constexpr std::int64_t kCoarseClockWindowNs = 100000000LL; // 100 ms coarse-jiffy disambiguation window
+    if (!shard_path.empty() &&
+        (changed_ns == 0 || changed_ns + kCoarseClockWindowNs >= snap.start_realtime_ns ||
+         l1_evicted_after || sqlite_evicted_after)) {
+        const auto hit = DiskProvenanceStore::lookup_with_time(
+            layer_root, st, shard_path, chunk_key, is_missing, nullptr, /*stat_only_time_check=*/true);
+        if (hit.provenance && hit.provenance->valid) {
+            if (sqlite_epoch != 0 && hit.pub_epoch_id == sqlite_epoch && hit.pub_seq != 0)
+                return hit.pub_seq > sqlite_start_seq;
+            if (hit.published_ns != 0)
+                return hit.published_ns > snap.start_realtime_ns;
+            return false;
+        }
+        if (l1_evicted_after || sqlite_evicted_after)
+            return true;
+        if (sqlite_epoch != 0 && hit.bucket_evicted_max_pub_epoch == sqlite_epoch &&
+            hit.bucket_evicted_max_pub_seq != 0) {
+            if (hit.bucket_evicted_max_pub_seq > sqlite_start_seq)
+                return true;
+        } else if (hit.bucket_evicted_max_published_ns > snap.start_realtime_ns) {
+            return true;
+        }
+    }
+    return false;
 }
 
 inline bool disk_entry_published_after(const std::string& layer_root, const platform::FileStat& st,
@@ -979,24 +1244,10 @@ inline bool disk_entry_published_after(const std::string& layer_root, const plat
                                        bool is_missing, std::uint64_t disk_start_seq,
                                        std::int64_t start_realtime_ns)
 {
-    auto& reg = DiskProvenanceRegistry::instance();
-    bool l1_evicted_after = false;
-    if (auto in_mem = reg.published_after(st, shard_path, chunk_key, is_missing,
-                                          disk_start_seq, start_realtime_ns, &l1_evicted_after))
-        return *in_mem;
-    const std::int64_t changed_ns = st.changed.seconds * 1000000000LL + st.changed.nanoseconds;
-    if (changed_ns > start_realtime_ns)
-        return true;
-    constexpr std::int64_t kCoarseClockWindowNs = 100000000LL; // 100 ms coarse-jiffy disambiguation window
-    if (!shard_path.empty() && (changed_ns == 0 || changed_ns + kCoarseClockWindowNs >= start_realtime_ns)) {
-        const auto hit = DiskProvenanceStore::lookup_with_time(
-            layer_root, st, shard_path, chunk_key, is_missing, nullptr, /*stat_only_time_check=*/true);
-        if (hit.provenance && hit.provenance->valid && hit.published_ns != 0)
-            return hit.published_ns > start_realtime_ns;
-        if (l1_evicted_after || hit.bucket_evicted_max_published_ns > start_realtime_ns)
-            return true;
-    }
-    return false;
+    DiskVisibilitySnapshot snap{};
+    snap.disk_start_seq = disk_start_seq;
+    snap.start_realtime_ns = start_realtime_ns;
+    return disk_entry_published_after(layer_root, st, shard_path, chunk_key, is_missing, snap);
 }
 struct ChannelPolicy {
     std::atomic<bool> enabled{false};

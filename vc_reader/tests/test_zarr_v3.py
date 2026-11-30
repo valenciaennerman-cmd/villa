@@ -4376,6 +4376,763 @@ class V3RemoteTests(RemoteFixtureCase):
             finally:
                 self.server.request_hook = None
 
+    @unittest.skipUnless(hasattr(os, 'mkfifo') and hasattr(os, 'kill'), 'POSIX FIFO/flock/signals required')
+    def test_b18_a_same_process_post_rename_pre_provenance_visibility(self):
+        """B18-A: complete file already visible on disk while same-process provenance callback
+        is still pending remains usable with zero remote requests under HTTP 403 in both
+        slab and mmap modes, including for missing markers.
+        """
+        import struct as _struct
+
+        name = 'b18a-vis'
+        arr_root = self.root / name
+        arr_root.mkdir()
+        meta = json.dumps({
+            'zarr_format': 3, 'node_type': 'array', 'shape': [4, 4, 16],
+            'data_type': 'uint8', 'fill_value': 253, 'attributes': {},
+            'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [4, 4, 16]}},
+            'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+            'codecs': [{'name': 'sharding_indexed', 'configuration': {
+                'chunk_shape': [4, 4, 4],
+                'codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_location': 'end',
+            }}],
+        }).encode()
+        (arr_root / 'zarr.json').write_bytes(meta)
+        # Chunk 0 = 11, chunk 1 = missing, chunk 2 = 13, chunk 3 = 14
+        payload = bytes([11]) * 64 + bytes([13]) * 64 + bytes([14]) * 64
+        idx = bytearray(b'\xff' * (4 * 16))
+        _struct.pack_into('<QQ', idx, 0 * 16, 0, 64)
+        _struct.pack_into('<QQ', idx, 2 * 16, 64, 64)
+        _struct.pack_into('<QQ', idx, 3 * 16, 128, 64)
+        (arr_root / 'c/0/0').mkdir(parents=True)
+        (arr_root / 'c/0/0/0').write_bytes(payload + bytes(idx))
+        url = self.url + '/' + name
+
+        for read_mode in ('slab', 'mmap'):
+            with self.subTest(read_mode=read_mode):
+                cache = self.cache / f'b18a-{read_mode}'
+                # Seed chunks 0, 1 (missing), 3 so their bucket lock paths exist, then remove chunks 1 & 3.
+                with ZarrReader.open(url, cache_dir=cache, memory_cache=None, read_mode=read_mode, threads=1) as r0:
+                    self.assertEqual([int(r0[0, 0, 0]), int(r0[0, 0, 4]), int(r0[0, 0, 12])], [11, 253, 14])
+                    r0.flush()
+                lock_files = sorted(cache.rglob('.vc_reader_prov/*.lock'))
+                self.assertGreaterEqual(len(lock_files), 1)
+                c3 = next(cache.rglob('0/0/3'))
+                m1 = next(cache.rglob('0/0/1.missing'))
+                c3.unlink()
+                m1.unlink()
+
+                lock_ready = self.cache / f'b18a-{read_mode}-ready'
+                lock_go = self.cache / f'b18a-{read_mode}-go'
+                for p in (lock_ready, lock_go):
+                    if p.exists(): p.unlink()
+                blocker_code = (
+                    'import fcntl, os, time\n'
+                    'from pathlib import Path\n'
+                    f'fds = [os.open(p, os.O_RDWR | os.O_CREAT, 0o644) for p in {[str(p) for p in lock_files]!r}]\n'
+                    'for fd in fds: fcntl.flock(fd, fcntl.LOCK_EX)\n'
+                    f'Path({str(lock_ready)!r}).write_text("1")\n'
+                    f'while not Path({str(lock_go)!r}).exists(): time.sleep(0.002)\n'
+                    'for fd in fds: os.close(fd)\n'
+                )
+                bproc = subprocess.Popen([sys.executable, '-c', blocker_code])
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and not lock_ready.exists():
+                    time.sleep(0.002)
+                self.assertTrue(lock_ready.exists())
+
+                w_reader = ZarrReader.open(url, cache_dir=cache, memory_cache=None, read_mode=read_mode, threads=1)
+                deny_hits = {'count': 0}
+                try:
+                    self.assertEqual(int(w_reader[0, 0, 12]), 14)
+                    self.assertEqual(int(w_reader[0, 0, 4]), 253)
+                    # Wait deterministically until BOTH complete chunk 3 and missing marker 1 are visible on disk!
+                    deadline = time.monotonic() + 10.0
+                    while time.monotonic() < deadline:
+                        if c3.exists() and c3.stat().st_size == 64 and m1.exists():
+                            break
+                        time.sleep(0.002)
+                    self.assertTrue(c3.exists() and c3.stat().st_size == 64 and m1.exists())
+
+                    # Deny all shard HTTP requests with HTTP 403 while provenance callbacks remain paused!
+                    def deny_shard(handler):
+                        if handler.path == f'/{name}/c/0/0/0':
+                            deny_hits['count'] += 1
+                            handler.send_response(403)
+                            handler.send_header('Content-Length', '0')
+                            handler.end_headers()
+                            return True
+                        return False
+
+                    self.server.request_hook = deny_shard
+                    try:
+                        with ZarrReader.open(url, cache_dir=cache, memory_cache=None, read_mode=read_mode, threads=1) as r2:
+                            vals = [int(a.item()) for a in r2.read_many([
+                                np.s_[0:1, 0:1, 0:1],
+                                np.s_[0:1, 0:1, 4:5],
+                                np.s_[0:1, 0:1, 12:13],
+                            ])]
+                            self.assertEqual(vals, [11, 253, 14])
+                            self.assertEqual(r2.stats()['remote_fetches'], 0)
+                        self.assertEqual(deny_hits['count'], 0)
+                    finally:
+                        self.server.request_hook = None
+                finally:
+                    lock_go.write_text('1')
+                    bproc.wait(timeout=10)
+                    w_reader.flush()
+                    w_reader.close()
+
+    @staticmethod
+    def _wait_fifo_blocked(min_threads, timeout=10.0):
+        """Deterministically wait until at least `min_threads` threads in this process are
+        blocked opening a POSIX FIFO (Linux /proc/self/task/*/wchan), without opening the FIFO.
+        """
+        task_dir = Path('/proc/self/task')
+        deadline = time.monotonic() + timeout
+        if not task_dir.is_dir():
+            time.sleep(0.15)
+            return True
+        fifo_wchans = {'wait_for_partner', 'fifo_open', 'pipe_wait'}
+        while time.monotonic() < deadline:
+            blocked = 0
+            for td in task_dir.iterdir():
+                try:
+                    wc = (td / 'wchan').read_text().strip()
+                    if wc in fifo_wchans:
+                        blocked += 1
+                except OSError:
+                    pass
+            if blocked >= min_threads:
+                return True
+            time.sleep(0.002)
+        return False
+
+    @staticmethod
+    def _unblock_fifos(paths):
+        for p in paths:
+            if not p.exists():
+                continue
+            try:
+                fd = os.open(p, os.O_WRONLY | os.O_NONBLOCK)
+                os.close(fd)
+            except OSError:
+                pass
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo') and hasattr(os, 'kill'), 'POSIX FIFO/flock/signals required')
+    def test_b18_b_cross_process_sqlite_delayed_callback_visibility(self):
+        """B18-B: two independent writer processes sharing a SQLite-backed cache fetch chunks
+        from two revisions of one shard; both chunks are visible on disk before the reader
+        snapshot, and delayed provenance callbacks complete after the snapshot and before the
+        reader opens either chunk. Reader must succeed in both slab and mmap modes.
+        """
+        import sqlite3
+        import struct as _struct
+
+        name = 'b18b-xproc'
+        meta = json.dumps({
+            'zarr_format': 3, 'node_type': 'array', 'shape': [4, 4, 16],
+            'data_type': 'uint8', 'fill_value': 0, 'attributes': {},
+            'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [4, 4, 16]}},
+            'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+            'codecs': [{'name': 'sharding_indexed', 'configuration': {
+                'chunk_shape': [4, 4, 4],
+                'codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_location': 'end',
+            }}],
+        }).encode()
+
+        def mk_shard(vals):
+            p = bytearray()
+            ix = bytearray(b'\xff' * (4 * 16))
+            for i, v in enumerate(vals):
+                _struct.pack_into('<QQ', ix, i * 16, len(p), 64)
+                p.extend(bytes([v]) * 64)
+            return bytes(p + ix)
+
+        shard_a = mk_shard([11, 12, 13, 14])
+        shard_b = mk_shard([101, 102, 103, 104])
+        state = {'body': shard_a, 'etag': '"revA"', 'reqs': 0}
+        slock = threading.Lock()
+
+        def serve(handler):
+            if handler.path == f'/{name}/zarr.json':
+                handler.send_response(200)
+                handler.send_header('Content-Length', str(len(meta)))
+                handler.end_headers()
+                handler.wfile.write(meta)
+                return True
+            if handler.path == f'/{name}/c/0/0/0':
+                with slock:
+                    state['reqs'] += 1
+                    body, etag = state['body'], state['etag']
+                if_m = handler.headers.get('If-Match')
+                if if_m and if_m != etag:
+                    handler.send_response(412)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+                    return True
+                rng = handler.headers.get('Range') or ''
+                if rng.startswith('bytes=-'):
+                    n = int(rng[7:]); s, e = len(body) - n, len(body) - 1
+                else:
+                    a, b = rng.removeprefix('bytes=').split('-'); s, e = int(a), int(b)
+                part = body[s:e + 1]
+                handler.send_response(206)
+                handler.send_header('ETag', etag)
+                handler.send_header('Content-Range', f'bytes {s}-{e}/{len(body)}')
+                handler.send_header('Content-Length', str(len(part)))
+                handler.end_headers()
+                handler.wfile.write(part)
+                return True
+            return False
+
+        self.server.request_hook = serve
+        url = self.url + '/' + name
+        sub_env = os.environ.copy()
+        sub_env['PYTHONPATH'] = os.pathsep.join(sys.path)
+        try:
+            for read_mode in ('slab', 'mmap'):
+                with self.subTest(read_mode=read_mode):
+                    cache = self.cache / f'b18b-{read_mode}'
+                    with slock:
+                        state['body'], state['etag'] = shard_a, '"revA"'
+                    with ZarrReader.open(url, cache_dir=cache, cache_max_bytes=64 << 20, memory_cache=None, threads=1) as rs:
+                        self.assertEqual([int(rs[0, 0, 0]), int(rs[0, 0, 4]), int(rs[0, 0, 8]), int(rs[0, 0, 12])],
+                                         [11, 12, 13, 14])
+                        rs.flush()
+                    lock_files = sorted(cache.rglob('.vc_reader_prov/*.lock'))
+                    c0 = next(cache.rglob('0/0/0'))
+                    c1 = next(cache.rglob('0/0/1'))
+                    c2 = next(cache.rglob('0/0/2'))
+                    c3 = next(cache.rglob('0/0/3'))
+                    c0.unlink(); c1.unlink(); c2.unlink(); c3.unlink()
+
+                    lock_ready = self.cache / f'b18b-{read_mode}-ready'
+                    lock_go = self.cache / f'b18b-{read_mode}-go'
+                    for p in (lock_ready, lock_go):
+                        if p.exists(): p.unlink()
+                    blocker_code = (
+                        'import fcntl, os, time\n'
+                        'from pathlib import Path\n'
+                        f'fds = [os.open(p, os.O_RDWR | os.O_CREAT, 0o644) for p in {[str(p) for p in lock_files]!r}]\n'
+                        'for fd in fds: fcntl.flock(fd, fcntl.LOCK_EX)\n'
+                        f'Path({str(lock_ready)!r}).write_text("1")\n'
+                        f'while not Path({str(lock_go)!r}).exists(): time.sleep(0.002)\n'
+                        'for fd in fds: os.close(fd)\n'
+                    )
+                    bproc = subprocess.Popen([sys.executable, '-c', blocker_code])
+                    w1_proc = w2_proc = None
+                    try:
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline and not lock_ready.exists():
+                            time.sleep(0.002)
+                        self.assertTrue(lock_ready.exists())
+
+                        # Writer process 1: fetches chunk 1 (val 12, rev A), commits SQLite, blocks on bucket flock!
+                        w1_code = (
+                            'from vc_reader.reader import ZarrReader\n'
+                            f'with ZarrReader.open({url!r}, cache_dir={str(cache)!r}, cache_max_bytes=64<<20, memory_cache=None, threads=1) as w:\n'
+                            '    assert int(w[0, 0, 4]) == 12\n'
+                            '    w.flush()\n'
+                        )
+                        w1_proc = subprocess.Popen([sys.executable, '-c', w1_code], env=sub_env,
+                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline and not (c1.exists() and c1.stat().st_size == 64):
+                            time.sleep(0.002)
+                        self.assertTrue(c1.exists() and c1.stat().st_size == 64)
+                        ino1 = c1.stat().st_ino
+                        dbp = cache / '.vc_reader_cache.sqlite3'
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            with sqlite3.connect(f'file:{dbp}?mode=ro', uri=True) as conn:
+                                if conn.execute('SELECT COUNT(*) FROM pub_inodes WHERE inode=?', (ino1,)).fetchone()[0] > 0:
+                                    break
+                            time.sleep(0.002)
+
+                        # Switch shard revision to rev B, then Writer process 2 fetches chunk 2 (val 103, rev B)!
+                        with slock:
+                            state['body'], state['etag'] = shard_b, '"revB"'
+                        w2_code = (
+                            'from vc_reader.reader import ZarrReader\n'
+                            f'with ZarrReader.open({url!r}, cache_dir={str(cache)!r}, cache_max_bytes=64<<20, memory_cache=None, threads=1) as w:\n'
+                            '    assert int(w[0, 0, 8]) == 103\n'
+                            '    w.flush()\n'
+                        )
+                        w2_proc = subprocess.Popen([sys.executable, '-c', w2_code], env=sub_env,
+                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline and not (c2.exists() and c2.stat().st_size == 64):
+                            time.sleep(0.002)
+                        self.assertTrue(c2.exists() and c2.stat().st_size == 64)
+                        ino2 = c2.stat().st_ino
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            with sqlite3.connect(f'file:{dbp}?mode=ro', uri=True) as conn:
+                                if conn.execute('SELECT COUNT(*) FROM pub_inodes WHERE inode=?', (ino2,)).fetchone()[0] > 0:
+                                    break
+                            time.sleep(0.002)
+
+                        # Pause reader on TWO FIFOs (c0, c3) AFTER init_read_session() so BOTH threads
+                        # (calling + 1 pool worker) pause BEFORE opening c1 or c2!
+                        os.mkfifo(c0)
+                        os.mkfifo(c3)
+                        with ZarrReader.open(url, cache_dir=cache, cache_max_bytes=64 << 20,
+                                             memory_cache=None, read_mode=read_mode, threads=1) as rd, \
+                             ThreadPoolExecutor(1) as ex:
+                            try:
+                                rd._ready()
+                                fut = ex.submit(lambda: [
+                                    int(a.item()) for a in rd.read_many([
+                                        np.s_[0:1, 0:1, 0:1],
+                                        np.s_[0:1, 0:1, 12:13],
+                                        np.s_[0:1, 0:1, 4:5],
+                                        np.s_[0:1, 0:1, 8:9],
+                                    ])
+                                ])
+                                self.assertTrue(self._wait_fifo_blocked(2, timeout=10.0),
+                                                'reader threads did not block on FIFOs c0/c3 after snapshot')
+
+                                # Release BOTH writers' delayed provenance callbacks AFTER snapshot and BEFORE c1/c2 open!
+                                lock_go.write_text('1')
+                                self.assertEqual(bproc.wait(timeout=10), 0); bproc = None
+                                _, err1 = w1_proc.communicate(timeout=15)
+                                self.assertEqual(w1_proc.returncode, 0, f'w1 failed: {err1}'); w1_proc = None
+                                _, err2 = w2_proc.communicate(timeout=15)
+                                self.assertEqual(w2_proc.returncode, 0, f'w2 failed: {err2}'); w2_proc = None
+
+                                # Unblock reader -> c1 (rev A) and c2 (rev B) are both pre-existing hits!
+                                self._unblock_fifos((c0, c3))
+                                vals = fut.result(timeout=15)
+                                self.assertEqual(vals, [101, 104, 12, 103])
+
+                                # Offline warm reread returns [12, 103] with 0 remote requests!
+                                with slock:
+                                    reqs_before = state['reqs']
+                                with ZarrReader.open(url, cache_dir=cache, offline=True, memory_cache=None,
+                                                     read_mode=read_mode, threads=1) as roff:
+                                    off_vals = [int(a.item()) for a in roff.read_many([np.s_[0:1, 0:1, 4:5], np.s_[0:1, 0:1, 8:9]])]
+                                    self.assertEqual(off_vals, [12, 103])
+                                with slock:
+                                    self.assertEqual(state['reqs'], reqs_before)
+                            finally:
+                                self._unblock_fifos((c0, c3))
+                    finally:
+                        try: lock_go.write_text('1')
+                        except OSError: pass
+                        for proc in (bproc, w1_proc, w2_proc):
+                            if proc is not None:
+                                try: proc.kill(); proc.wait(timeout=5)
+                                except Exception: pass
+        finally:
+            self.server.request_hook = None
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo') and hasattr(os, 'kill'), 'POSIX FIFO/flock/signals required')
+    def test_b19_stale_reordered_callback_preserves_surviving_provenance(self):
+        """B19: two independent writer processes replacing the same chunk with identical bytes
+        and same ETag preserve verifiable provenance for the surviving inode even when Writer B
+        finishes completely before Writer A's stale provenance callback resumes (enforced
+        deterministically via flock + SIGSTOP/SIGCONT), so a separate reader consumes B's
+        surviving post-snapshot file without refetching it.
+        """
+        import signal
+        import sqlite3
+        import struct as _struct
+
+        name = 'b19-surv'
+        meta = json.dumps({
+            'zarr_format': 3, 'node_type': 'array', 'shape': [4, 4, 16],
+            'data_type': 'uint8', 'fill_value': 0, 'attributes': {},
+            'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [4, 4, 16]}},
+            'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+            'codecs': [{'name': 'sharding_indexed', 'configuration': {
+                'chunk_shape': [4, 4, 4],
+                'codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_location': 'end',
+            }}],
+        }).encode()
+        payload = bytes([11]) * 64 + bytes([12]) * 64 + bytes([13]) * 64 + bytes([14]) * 64
+        ix = bytearray(b'\xff' * (4 * 16))
+        for i in range(4):
+            _struct.pack_into('<QQ', ix, i * 16, i * 64, 64)
+        shard_a = payload + bytes(ix)
+
+        wb_in_http = threading.Event()
+        wb_go_http = threading.Event()
+        c2_calls = {'hold_first': False, 'reader_ranges': []}
+        slock = threading.Lock()
+
+        def serve(handler):
+            if handler.path == f'/{name}/zarr.json':
+                handler.send_response(200)
+                handler.send_header('Content-Length', str(len(meta)))
+                handler.end_headers()
+                handler.wfile.write(meta)
+                return True
+            if handler.path == f'/{name}/c/0/0/0':
+                rng = handler.headers.get('Range') or ''
+                hold = False
+                with slock:
+                    c2_calls['reader_ranges'].append(rng)
+                    if rng == 'bytes=128-191' and c2_calls['hold_first']:
+                        c2_calls['hold_first'] = False
+                        hold = True
+                if hold:
+                    wb_in_http.set()
+                    wb_go_http.wait(timeout=15.0)
+                if rng.startswith('bytes=-'):
+                    n = int(rng[7:]); s, e = len(shard_a) - n, len(shard_a) - 1
+                else:
+                    a, b = rng.removeprefix('bytes=').split('-'); s, e = int(a), int(b)
+                part = shard_a[s:e + 1]
+                handler.send_response(206)
+                handler.send_header('ETag', '"revA"')
+                handler.send_header('Content-Range', f'bytes {s}-{e}/{len(shard_a)}')
+                handler.send_header('Content-Length', str(len(part)))
+                handler.end_headers()
+                handler.wfile.write(part)
+                return True
+            return False
+
+        self.server.request_hook = serve
+        url = self.url + '/' + name
+        cache = self.cache / 'b19-cache'
+        sub_env = os.environ.copy()
+        sub_env['PYTHONPATH'] = os.pathsep.join(sys.path)
+        try:
+            # Seed chunks 0, 1, 2 so SQLite & bucket locks exist, then remove all three.
+            with ZarrReader.open(url, cache_dir=cache, cache_max_bytes=64 << 20, memory_cache=None, threads=1) as rs:
+                self.assertEqual([int(rs[0, 0, 0]), int(rs[0, 0, 4]), int(rs[0, 0, 8])], [11, 12, 13])
+                rs.flush()
+            lock_files = sorted(cache.rglob('.vc_reader_prov/*.lock'))
+            c0 = next(cache.rglob('0/0/0'))
+            c1 = next(cache.rglob('0/0/1'))
+            c2 = next(cache.rglob('0/0/2'))
+            c0.unlink(); c1.unlink(); c2.unlink()
+
+            # Pause Reader on TWO FIFOs (c0, c1) AFTER snapshot while c2 does NOT exist yet!
+            # Contiguous missing c0+c1 coalesces to bytes=0-127, never overlapping c2 (bytes=128-191).
+            os.mkfifo(c0)
+            os.mkfifo(c1)
+            bproc = wa_proc = wb_proc = None
+            wa_stopped = False
+            lock_go = self.cache / 'b19-lock-go'
+            lock_ready = self.cache / 'b19-lock-ready'
+            for p in (lock_go, lock_ready):
+                if p.exists(): p.unlink()
+            try:
+                with ZarrReader.open(url, cache_dir=cache, cache_max_bytes=64 << 20,
+                                     memory_cache=None, read_mode='slab', threads=1) as rd, \
+                     ThreadPoolExecutor(1) as ex:
+                    try:
+                        rd._ready()
+                        fut = ex.submit(lambda: [
+                            int(a.item()) for a in rd.read_many([
+                                np.s_[0:1, 0:1, 0:1],
+                                np.s_[0:1, 0:1, 4:5],
+                                np.s_[0:1, 0:1, 8:9],
+                            ])
+                        ])
+                        self.assertTrue(self._wait_fifo_blocked(2, timeout=10.0),
+                                        'reader threads did not block on FIFOs c0/c1 after snapshot')
+
+                        # Hold bucket flock so Writer A pauses AFTER rename + SQLite commit, BEFORE L2 write!
+                        blocker_code = (
+                            'import fcntl, os, time\n'
+                            'from pathlib import Path\n'
+                            f'fds = [os.open(p, os.O_RDWR | os.O_CREAT, 0o644) for p in {[str(p) for p in lock_files]!r}]\n'
+                            'for fd in fds: fcntl.flock(fd, fcntl.LOCK_EX)\n'
+                            f'Path({str(lock_ready)!r}).write_text("1")\n'
+                            f'while not Path({str(lock_go)!r}).exists(): time.sleep(0.002)\n'
+                            'for fd in fds: os.close(fd)\n'
+                        )
+                        bproc = subprocess.Popen([sys.executable, '-c', blocker_code])
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline and not lock_ready.exists():
+                            time.sleep(0.002)
+                        self.assertTrue(lock_ready.exists())
+
+                        writer_code = (
+                            'from vc_reader.reader import ZarrReader\n'
+                            f'with ZarrReader.open({url!r}, cache_dir={str(cache)!r}, cache_max_bytes=64<<20, memory_cache=None, threads=1) as w:\n'
+                            '    assert int(w[0, 0, 8]) == 13\n'
+                            '    w.flush()\n'
+                        )
+
+                        # 1. Start Writer B and hold it in HTTP payload bytes=128-191 (same bytes & ETag "revA")!
+                        with slock:
+                            c2_calls['hold_first'] = True
+                        wb_proc = subprocess.Popen([sys.executable, '-c', writer_code], env=sub_env,
+                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        if not wb_in_http.wait(timeout=10.0):
+                            rc = wb_proc.poll()
+                            out_b, err_b = wb_proc.communicate(timeout=2) if rc is not None else ('', '')
+                            with slock:
+                                seen_ranges = list(c2_calls['reader_ranges'])
+                            self.fail(f'wb_in_http timeout: rc={rc}, ranges={seen_ranges!r}, out={out_b!r}, err={err_b!r}')
+
+                        # 2. Start Writer A -> fetches bytes=128-191, renames c2 (ino_a), commits SQLite, blocks on flock!
+                        wa_proc = subprocess.Popen([sys.executable, '-c', writer_code], env=sub_env,
+                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline and not (c2.exists() and c2.stat().st_size == 64):
+                            time.sleep(0.002)
+                        self.assertTrue(c2.exists())
+                        ino_a = c2.stat().st_ino
+                        dbp = cache / '.vc_reader_cache.sqlite3'
+                        deadline = time.monotonic() + 10.0
+                        while time.monotonic() < deadline:
+                            with sqlite3.connect(f'file:{dbp}?mode=ro', uri=True) as conn:
+                                if conn.execute('SELECT COUNT(*) FROM pub_inodes WHERE inode=?', (ino_a,)).fetchone()[0] > 0:
+                                    break
+                            time.sleep(0.002)
+                        # Freeze Writer A with SIGSTOP while blocked on bucket flock (SQLite tx already committed)!
+                        os.kill(wa_proc.pid, signal.SIGSTOP)
+                        wa_stopped = True
+
+                        # 3. Release bucket flock so Writer B runs completely and records provenance for ino_b!
+                        lock_go.write_text('1')
+                        self.assertEqual(bproc.wait(timeout=10), 0); bproc = None
+
+                        wb_go_http.set()
+                        _, errb = wb_proc.communicate(timeout=15)
+                        self.assertEqual(wb_proc.returncode, 0, f'Writer B failed: {errb}'); wb_proc = None
+                        ino_b = c2.stat().st_ino
+                        self.assertNotEqual(ino_b, ino_a)
+
+                        # 4. Resume Writer A AFTER Writer B finished -> stale callback must NOT clobber ino_b!
+                        os.kill(wa_proc.pid, signal.SIGCONT)
+                        wa_stopped = False
+                        _, erra = wa_proc.communicate(timeout=15)
+                        self.assertEqual(wa_proc.returncode, 0, f'Writer A failed: {erra}'); wa_proc = None
+                        self.assertEqual(c2.stat().st_ino, ino_b)
+
+                        # 5. Unblock Reader: must fetch ONLY c0+c1 (bytes=0-127), NEVER refetch c2 (128-191)!
+                        with slock:
+                            c2_calls['reader_ranges'].clear()
+                        self._unblock_fifos((c0, c1))
+                        vals = fut.result(timeout=15)
+                        self.assertEqual(vals, [11, 12, 13])
+                        with slock:
+                            ranges = list(c2_calls['reader_ranges'])
+                        self.assertNotIn('bytes=128-191', ranges, f'surviving B provenance lost -> refetched c2: {ranges}')
+                        self.assertNotIn('bytes=0-191', ranges, f'surviving B provenance lost -> coalesced refetch: {ranges}')
+                    finally:
+                        wb_go_http.set()
+                        try: lock_go.write_text('1')
+                        except OSError: pass
+                        if wa_stopped and wa_proc is not None:
+                            try: os.kill(wa_proc.pid, signal.SIGCONT)
+                            except OSError: pass
+                        self._unblock_fifos((c0, c1))
+            finally:
+                for proc in (bproc, wa_proc, wb_proc):
+                    if proc is not None:
+                        try: proc.kill(); proc.wait(timeout=5)
+                        except Exception: pass
+        finally:
+            self.server.request_hook = None
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo') and hasattr(os, 'fork'), 'POSIX FIFO/fork required')
+    def test_b18_b19_multidir_readonly_post_snapshot_and_fork(self):
+        """Adversarial Phase 8 coverage:
+        1. Multiple SQLite-backed cache directories with cache_writes=False read-only reader.
+        2. Post-snapshot cross-process incompatible publication MUST raise 'shard changed during read'.
+        3. Post-snapshot cross-process compatible publication accepted without refetch.
+        4. Forked worker safely reopens SqlitePubReader after parent snapshot/read.
+        """
+        import sqlite3
+        import struct as _struct
+
+        name = 'b18-multi-adv'
+        meta = json.dumps({
+            'zarr_format': 3, 'node_type': 'array', 'shape': [4, 4, 16],
+            'data_type': 'uint8', 'fill_value': 0, 'attributes': {},
+            'chunk_grid': {'name': 'regular', 'configuration': {'chunk_shape': [4, 4, 16]}},
+            'chunk_key_encoding': {'name': 'default', 'configuration': {'separator': '/'}},
+            'codecs': [{'name': 'sharding_indexed', 'configuration': {
+                'chunk_shape': [4, 4, 4],
+                'codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_codecs': [{'name': 'bytes', 'configuration': {'endian': 'little'}}],
+                'index_location': 'end',
+            }}],
+        }).encode()
+
+        def mk_shard(vals):
+            p = bytearray()
+            ix = bytearray(b'\xff' * (4 * 16))
+            for i, v in enumerate(vals):
+                _struct.pack_into('<QQ', ix, i * 16, len(p), 64)
+                p.extend(bytes([v]) * 64)
+            return bytes(p + ix)
+
+        shard_a = mk_shard([11, 12, 13, 14])
+        shard_b = mk_shard([101, 102, 103, 104])
+        state = {'body': shard_a, 'etag': '"revA"', 'deny': False, 'ranges': []}
+        slock = threading.Lock()
+
+        def serve(handler):
+            if handler.path == f'/{name}/zarr.json':
+                handler.send_response(200)
+                handler.send_header('Content-Length', str(len(meta)))
+                handler.end_headers()
+                handler.wfile.write(meta)
+                return True
+            if handler.path == f'/{name}/c/0/0/0':
+                with slock:
+                    deny = state['deny']
+                    body, etag = state['body'], state['etag']
+                    rng = handler.headers.get('Range') or ''
+                    state['ranges'].append(rng)
+                if deny:
+                    handler.send_response(403)
+                    handler.send_header('Content-Length', '0')
+                    handler.end_headers()
+                    return True
+                if rng.startswith('bytes=-'):
+                    n = int(rng[7:]); s, e = len(body) - n, len(body) - 1
+                else:
+                    a, b = rng.removeprefix('bytes=').split('-'); s, e = int(a), int(b)
+                part = body[s:e + 1]
+                handler.send_response(206)
+                handler.send_header('ETag', etag)
+                handler.send_header('Content-Range', f'bytes {s}-{e}/{len(body)}')
+                handler.send_header('Content-Length', str(len(part)))
+                handler.end_headers()
+                handler.wfile.write(part)
+                return True
+            return False
+
+        self.server.request_hook = serve
+        url = self.url + '/' + name
+        sub_env = os.environ.copy()
+        sub_env['PYTHONPATH'] = os.pathsep.join(sys.path)
+        try:
+            # --- 1. Multi-dir SQLite-backed caches + cache_writes=False read-only reader ---
+            d1 = self.cache / 'multi-d1'
+            d2 = self.cache / 'multi-d2'
+            with slock:
+                state['body'], state['etag'], state['deny'] = shard_a, '"revA"', False
+            with ZarrReader.open(url, cache_dir=d1, cache_max_bytes=64 << 20, memory_cache=None, threads=1) as r1:
+                self.assertEqual(int(r1[0, 0, 4]), 12)
+                r1.flush()
+            with slock:
+                state['body'], state['etag'] = shard_b, '"revB"'
+            with ZarrReader.open(url, cache_dir=d2, cache_max_bytes=64 << 20, memory_cache=None, threads=1) as r2:
+                self.assertEqual(int(r2[0, 0, 8]), 103)
+                r2.flush()
+            with slock:
+                state['deny'] = True
+                state['ranges'].clear()
+            for mode in ('slab', 'mmap'):
+                with self.subTest(case='multidir_ro', mode=mode):
+                    with ZarrReader.open(url, cache_dir=[d1, d2], cache_writes=False, memory_cache=None,
+                                         read_mode=mode, threads=1) as rro:
+                        vals = [int(a.item()) for a in rro.read_many([np.s_[0:1, 0:1, 4:5], np.s_[0:1, 0:1, 8:9]])]
+                        self.assertEqual(vals, [12, 103])
+                        self.assertEqual(rro.stats()['remote_fetches'], 0)
+            with slock:
+                self.assertEqual(state['ranges'], [])
+                state['deny'] = False
+
+            # --- 2 & 3. Post-snapshot cross-process incompatible (must fail) & compatible (must reuse) ---
+            for expect_conflict in (True, False):
+                for mode in ('slab', 'mmap'):
+                    with self.subTest(case='post_snapshot_xproc', conflict=expect_conflict, mode=mode):
+                        cache = self.cache / f'post-{"bad" if expect_conflict else "ok"}-{mode}'
+                        with slock:
+                            state['body'], state['etag'] = shard_a, '"revA"'
+                        with ZarrReader.open(url, cache_dir=cache, cache_max_bytes=64 << 20, memory_cache=None, threads=1) as rs:
+                            self.assertEqual([int(rs[0, 0, 0]), int(rs[0, 0, 4]), int(rs[0, 0, 8])], [11, 12, 13])
+                            rs.flush()
+                        c0 = next(cache.rglob('0/0/0'))
+                        c1 = next(cache.rglob('0/0/1'))
+                        c2 = next(cache.rglob('0/0/2'))
+                        c0.unlink(); c1.unlink(); c2.unlink()
+                        os.mkfifo(c0); os.mkfifo(c1)
+                        try:
+                            with ZarrReader.open(url, cache_dir=cache, cache_max_bytes=64 << 20,
+                                                 memory_cache=None, read_mode=mode, threads=1) as rd, \
+                                 ThreadPoolExecutor(1) as ex:
+                                try:
+                                    rd._ready()
+                                    fut = ex.submit(lambda: [
+                                        int(a.item()) for a in rd.read_many([
+                                            np.s_[0:1, 0:1, 0:1],
+                                            np.s_[0:1, 0:1, 4:5],
+                                            np.s_[0:1, 0:1, 8:9],
+                                        ])
+                                    ])
+                                    self.assertTrue(self._wait_fifo_blocked(2, timeout=10.0))
+
+                                    # Publish c2 from an independent writer process AFTER reader snapshot!
+                                    with slock:
+                                        if expect_conflict:
+                                            state['body'], state['etag'] = shard_b, '"revB"'
+                                        else:
+                                            state['body'], state['etag'] = shard_a, '"revA"'
+                                    w_val = 103 if expect_conflict else 13
+                                    w_code = (
+                                        'from vc_reader.reader import ZarrReader\n'
+                                        f'with ZarrReader.open({url!r}, cache_dir={str(cache)!r}, cache_max_bytes=64<<20, memory_cache=None, threads=1) as w:\n'
+                                        f'    assert int(w[0, 0, 8]) == {w_val}\n'
+                                        '    w.flush()\n'
+                                    )
+                                    res = subprocess.run([sys.executable, '-c', w_code], env=sub_env,
+                                                         capture_output=True, text=True, timeout=15)
+                                    self.assertEqual(res.returncode, 0, res.stderr)
+
+                                    # Server serves revA to reader when reader fetches c0+c1!
+                                    with slock:
+                                        state['body'], state['etag'] = shard_a, '"revA"'
+                                        state['ranges'].clear()
+                                    self._unblock_fifos((c0, c1))
+                                    if expect_conflict:
+                                        with self.assertRaisesRegex(RuntimeError, 'shard changed during read'):
+                                            fut.result(timeout=15)
+                                    else:
+                                        self.assertEqual(fut.result(timeout=15), [11, 12, 13])
+                                        with slock:
+                                            ranges = list(state['ranges'])
+                                        self.assertNotIn('bytes=128-191', ranges)
+                                        self.assertNotIn('bytes=0-191', ranges)
+                                finally:
+                                    self._unblock_fifos((c0, c1))
+                        finally:
+                            self._unblock_fifos((c0, c1))
+
+            # --- 4. Forked worker reopens SqlitePubReader cleanly in a single-threaded subprocess ---
+            fork_code = (
+                'import os, numpy as np\n'
+                'from vc_reader.reader import ZarrReader\n'
+                f'r = ZarrReader.open({url!r}, cache_dir=[{str(d1)!r}, {str(d2)!r}], offline=True, cache_writes=False, memory_cache=None, threads=1)\n'
+                'assert [int(a.item()) for a in r.read_many([np.s_[0:1, 0:1, 4:5], np.s_[0:1, 0:1, 8:9]])] == [12, 103]\n'
+                'pid = os.fork()\n'
+                'if pid == 0:\n'
+                '    try:\n'
+                '        vals = [int(a.item()) for a in r.read_many([np.s_[0:1, 0:1, 4:5], np.s_[0:1, 0:1, 8:9]])]\n'
+                '        os._exit(0 if vals == [12, 103] else 41)\n'
+                '    except Exception:\n'
+                '        os._exit(42)\n'
+                '_, st = os.waitpid(pid, 0)\n'
+                'r.close()\n'
+                'assert os.WIFEXITED(st) and os.WEXITSTATUS(st) == 0, st\n'
+            )
+            fres = subprocess.run([sys.executable, '-c', fork_code], env=sub_env,
+                                  capture_output=True, text=True, timeout=15)
+            self.assertEqual(fres.returncode, 0, f'forked SqlitePubReader failed: {fres.stderr}')
+        finally:
+            self.server.request_hook = None
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -146,6 +146,7 @@ public:
         std::uint64_t disk_start_seq = 0;
         std::uint64_t map_start_seq = 0;
         std::int64_t start_realtime_ns = 0;
+        DiskVisibilitySnapshot disk_visibility;
         std::unordered_map<std::string, std::vector<std::size_t>> planned_positions;
         std::unordered_map<std::string, ShardPin> shards;
 

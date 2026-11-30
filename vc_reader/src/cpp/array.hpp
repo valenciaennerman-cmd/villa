@@ -360,6 +360,11 @@ public:
         }
         for (auto& l : spec_.layers)
             codecs_.push_back(parse_chunk_codec(l.codec));
+        layer_pub_readers_.resize(spec_.layers.size());
+        for (std::size_t li = 0; li < spec_.layers.size(); ++li) {
+            if (auto dbp = find_layer_sqlite_db(spec_.layers[li]))
+                layer_pub_readers_[li] = std::make_shared<SqlitePubReader>(std::move(*dbp));
+        }
         remote_codec_ = parse_chunk_codec(spec_.remote_codec);
         if (!spec_.remote_url.empty() && !spec_.offline)
             http_ = std::make_unique<HttpClient>(spec_.http);
@@ -384,6 +389,13 @@ public:
     {
         if (writes_)
             writes_->flush();
+    }
+
+    void close_pub_readers()
+    {
+        std::lock_guard lock(pub_readers_mutex_);
+        for (auto& r : layer_pub_readers_)
+            r.reset();
     }
 
     std::size_t pending_writes() { return writes_ ? writes_->outstanding() : 0; }
@@ -1713,10 +1725,81 @@ private:
         DiskSourceInfo disk_source{};
     };
 
+    std::optional<std::filesystem::path> find_layer_sqlite_db(const LayerSpec& l) const
+    {
+        if (l.kind == "array" || l.root.empty())
+            return std::nullopt;
+        if (spec_.disk_cache && spec_.disk_cache->contains_path(l.root))
+            return spec_.disk_cache->db_path();
+        std::error_code ec;
+        std::filesystem::path cur = std::filesystem::weakly_canonical(utf8Path(l.root), ec);
+        if (ec)
+            cur = utf8Path(l.root);
+        for (int depth = 0; depth < 12 && !cur.empty(); ++depth) {
+            const auto candidate = cur / ".vc_reader_cache.sqlite3";
+            if (std::filesystem::is_regular_file(candidate, ec) && !ec)
+                return candidate;
+            const auto parent = cur.parent_path();
+            if (parent == cur)
+                break;
+            cur = parent;
+        }
+        return std::nullopt;
+    }
+
     void init_read_session(ZarrStorage::ReadSession& session) const
     {
+        auto reg_snap = DiskProvenanceRegistry::instance().snapshot_for_read();
+        session.disk_start_seq = reg_snap.disk_start_seq;
+        session.disk_visibility.disk_start_seq = reg_snap.disk_start_seq;
+        session.disk_visibility.preexisting_inflight.clear();
+        for (const auto& [target_path, id] : reg_snap.active_inflight) {
+            platform::FileStat cur{};
+            if (platform::stat_path(utf8Path(target_path), cur) == 0 &&
+                cur.regular && cur.device == id.device && cur.inode == id.inode) {
+                session.disk_visibility.preexisting_inflight.push_back(cur);
+            }
+        }
+        session.disk_visibility.layers.clear();
+        if (!spec_.layers.empty()) {
+            session.disk_visibility.layers.reserve(spec_.layers.size());
+            for (std::size_t li = 0; li < spec_.layers.size(); ++li) {
+                const auto& l = spec_.layers[li];
+                if (l.kind == "array" || l.root.empty())
+                    continue;
+                std::shared_ptr<SqlitePubReader> reader;
+                {
+                    std::lock_guard lock(pub_readers_mutex_);
+                    if (li < layer_pub_readers_.size()) {
+                        if (!layer_pub_readers_[li]) {
+                            if (auto dbp = find_layer_sqlite_db(l))
+                                layer_pub_readers_[li] = std::make_shared<SqlitePubReader>(std::move(*dbp));
+                        }
+                        reader = layer_pub_readers_[li];
+                    }
+                }
+                if (reader) {
+                    const auto st = reader->read_state();
+                    if (st.valid && st.epoch_id != 0) {
+                        DiskLayerSnapshot ls;
+                        ls.layer_root = l.root;
+                        ls.has_sqlite = true;
+                        ls.sqlite_epoch_id = st.epoch_id;
+                        ls.sqlite_start_seq = st.seq;
+                        ls.check_sqlite = [reader](const platform::FileStat& fst,
+                                                   std::uint64_t epoch, std::uint64_t start_seq,
+                                                   bool force_lookup,
+                                                   bool& out_evicted, bool& out_unchanged) {
+                            return reader->check_published_after(
+                                fst, epoch, start_seq, force_lookup, out_evicted, out_unchanged);
+                        };
+                        session.disk_visibility.layers.push_back(std::move(ls));
+                    }
+                }
+            }
+        }
         session.start_realtime_ns = current_realtime_ns();
-        session.disk_start_seq = DiskProvenanceRegistry::instance().current_publish_seq();
+        session.disk_visibility.start_realtime_ns = session.start_realtime_ns;
         session.map_start_seq = maps_.current_seq();
         session.wb_start_gen = writes_ ? writes_->current_generation() : 0;
         session.mem_start_seq = cache_ ? cache_->current_seq() : 0;
@@ -1878,7 +1961,7 @@ private:
                             continue;
                         if (preexisting_only &&
                             disk_entry_published_after(layer.root, mst, shard_path, k, true,
-                                                       session->disk_start_seq, session->start_realtime_ns))
+                                                       session->disk_visibility))
                             return chunk_result(false);
                         auto disk_prov = !shard_path.empty()
                             ? lookup_disk_provenance(layer.root, mst, shard_path, k, true, nullptr)
@@ -1905,7 +1988,7 @@ private:
                     continue;
                 if (preexisting_only && layer.kind != "array" &&
                     disk_entry_published_after(layer.root, st, shard_path, k, false,
-                                               session->disk_start_seq, session->start_realtime_ns))
+                                               session->disk_visibility))
                     return chunk_result(false);
                 const bool require_verified_disk = !shard_path.empty() && ((during_session && session) || skip_unprovenanced);
                 ProvenancePtr disk_prov;
@@ -2055,7 +2138,7 @@ private:
             if (load.complete) {
                 const bool pre = session && load.preexisting_for(
                     session->mem_start_seq, session->wb_start_gen,
-                    session->disk_start_seq, session->start_realtime_ns,
+                    session->disk_visibility,
                     cache_.get(), writes_.get());
                 if (preexisting_only && !pre) {
                     unverified_refetch = missing;
@@ -2097,7 +2180,7 @@ private:
                 const auto meta = meta_of(j);
                 const bool pre = session && meta.preexisting_for(
                     session->mem_start_seq, session->wb_start_gen,
-                    session->disk_start_seq, session->start_realtime_ns,
+                    session->disk_visibility,
                     load.cache.get(), cache_.get(), writes_.get());
                 if (preexisting_only && !pre) {
                     unverified_refetch.push_back(c.index);
@@ -2664,7 +2747,7 @@ private:
                     if (st.regular) {
                         if (l.kind != "array" &&
                             disk_entry_published_after(l.root, st, sp, k, false,
-                                                       session.disk_start_seq, session.start_realtime_ns))
+                                                       session.disk_visibility))
                             return {};
                         return PreexistingHit{PreexistingHit::Kind::ChannelMode};
                     }
@@ -2680,7 +2763,7 @@ private:
                             throw std::system_error(errno, std::generic_category(), "stat " + mp);
                         if (mst.regular) {
                             if (disk_entry_published_after(l.root, mst, sp, k, true,
-                                                           session.disk_start_seq, session.start_realtime_ns))
+                                                           session.disk_visibility))
                                 return {};
                             return PreexistingHit{PreexistingHit::Kind::ChannelMode};
                         }
@@ -2734,7 +2817,7 @@ private:
                 if (st.regular) {
                     if (l.kind != "array" &&
                         disk_entry_published_after(l.root, st, sp, k, false,
-                                                   session.disk_start_seq, session.start_realtime_ns))
+                                                   session.disk_visibility))
                         return {};
                     out.kind = PreexistingHit::Kind::DiskLayers;
                     out.disk.push_back(PreexistingLayerHit{li, false, keep_fds ? std::move(f) : File{}, st, {}});
@@ -2757,7 +2840,7 @@ private:
                         throw std::system_error(errno, std::generic_category(), "stat " + mp);
                     if (mst.regular) {
                         if (disk_entry_published_after(l.root, mst, sp, k, true,
-                                                       session.disk_start_seq, session.start_realtime_ns))
+                                                       session.disk_visibility))
                             return {};
                         out.kind = PreexistingHit::Kind::DiskLayers;
                         out.disk.push_back(PreexistingLayerHit{li, true, keep_fds ? std::move(mf) : File{}, mst, {}});
@@ -3377,7 +3460,7 @@ private:
             }
             const bool pre_for_caller = session && loaded->preexisting_for(
                 session->mem_start_seq, session->wb_start_gen,
-                session->disk_start_seq, session->start_realtime_ns,
+                session->disk_visibility,
                 cache_.get(), writes_.get());
             if (during_session && session && !pre_for_caller && loaded->from_unprovenanced_cache &&
                 (!loaded->provenance || !loaded->provenance->valid)) {
@@ -3473,18 +3556,18 @@ private:
             const std::string target = l.root + "/" + k;
             DiskProvenanceRegistry::InflightRenameGuard rename_guard;
             std::function<void(const platform::FileStat&)> before_ren = [&](const platform::FileStat& pre) {
-                rename_guard.arm(pre);
+                rename_guard.arm(target, pre);
             };
-            std::function<void(const platform::FileStat&)> after_pub;
+            std::function<void(const PublishInfo&)> after_pub;
             if (prov && prov->valid) {
                 const auto digest = hash_bytes_128(data, size);
-                after_pub = [&, digest](const platform::FileStat& st) {
+                after_pub = [&, digest](const PublishInfo& info) {
                     maps_.erase(target);
-                    record_disk_provenance(l.root, st, prov->shard_path, k, false, prov, true, digest,
+                    record_disk_provenance(l.root, target, info, prov->shard_path, k, false, prov, true, digest,
                                            free_space_ok, &rename_guard);
                 };
             } else {
-                after_pub = [&](const platform::FileStat&) {
+                after_pub = [&](const PublishInfo&) {
                     maps_.erase(target);
                     rename_guard.disarm();
                 };
@@ -3508,13 +3591,13 @@ private:
     }
 
     void store_bytes(const std::string& path, const std::uint8_t* data, std::size_t size,
-                     const std::function<void(const platform::FileStat&)>& after_publish = {},
+                     const std::function<void(const PublishInfo&)>& after_publish = {},
                      const std::function<void(const platform::FileStat&)>& before_rename = {})
     {
         if (spec_.disk_cache)
-            spec_.disk_cache->write(path, data, size, false, after_publish, before_rename);
+            spec_.disk_cache->write_published(path, data, size, false, after_publish, before_rename);
         else
-            atomic_write(path, data, size, after_publish, before_rename);
+            atomic_write_published(path, data, size, after_publish, before_rename);
     }
 
     void store_missing(const std::string& k, const ProvenancePtr& prov = {})
@@ -3532,21 +3615,24 @@ private:
         };
         DiskProvenanceRegistry::InflightRenameGuard rename_guard;
         std::function<void(const platform::FileStat&)> before_ren = [&](const platform::FileStat& pre) {
-            rename_guard.arm(pre);
+            rename_guard.arm(path, pre);
         };
-        std::function<void(const platform::FileStat&)> after_pub;
+        std::function<void(const PublishInfo&)> after_pub;
         if (prov && prov->valid) {
-            after_pub = [&](const platform::FileStat& st) {
-                record_disk_provenance(l.root, st, prov->shard_path, k, true, prov, false, {0, 0},
+            after_pub = [&](const PublishInfo& info) {
+                record_disk_provenance(l.root, path, info, prov->shard_path, k, true, prov, false, {0, 0},
                                        free_space_ok, &rename_guard);
             };
         } else {
-            after_pub = [&](const platform::FileStat&) {
+            after_pub = [&](const PublishInfo&) {
                 rename_guard.disarm();
             };
         }
         try {
-            atomic_write(path, nullptr, 0, after_pub, before_ren);
+            if (spec_.disk_cache && spec_.disk_cache->contains_path(path))
+                spec_.disk_cache->write_missing(path, after_pub, before_ren);
+            else
+                atomic_write_published(path, nullptr, 0, after_pub, before_ren);
         } catch (const std::exception& e) {
             write_failed(e.what());
         }
@@ -3595,6 +3681,8 @@ private:
     std::string last_write_error_, last_corrupt_;
     mutable std::mutex miss_mutex_;
     std::set<Index> misses_;  // offline_fill
+    mutable std::mutex pub_readers_mutex_;
+    mutable std::vector<std::shared_ptr<SqlitePubReader>> layer_pub_readers_;
     // Last member: destroyed first, so queued writes finish while everything they use still exists.
     std::unique_ptr<WriteBehind> writes_;
 };

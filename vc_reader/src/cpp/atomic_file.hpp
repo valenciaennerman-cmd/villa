@@ -5,17 +5,73 @@
 #include <unistd.h>
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <random>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace vcr {
+
+inline std::int64_t current_realtime_ns() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+// Metadata captured atomically at file publication time (immediately after OS rename
+// and, for SQLite-backed DiskCaches, inside the same BEGIN IMMEDIATE..COMMIT transaction),
+// independent of when any subsequent provenance callback executes.
+struct PublishInfo {
+    platform::FileStat stat{};
+    std::int64_t rename_ns = 0;
+    std::uint64_t pub_epoch_id = 0;
+    std::uint64_t pub_seq = 0;
+};
+
+// Cross-process SQLite publication snapshot for one cache layer, without exposing <sqlite3.h>.
+// `check_sqlite(st, epoch, start_seq, force_lookup, out_evicted_after, out_unchanged)`:
+//   returns std::optional<bool>(true/false) when SQLite conclusively classifies `st`,
+//   or std::nullopt when SQLite is unavailable / epoch changed / `st` not in pub_inodes.
+struct DiskLayerSnapshot {
+    std::string layer_root;
+    bool has_sqlite = false;
+    std::uint64_t sqlite_epoch_id = 0;
+    std::uint64_t sqlite_start_seq = 0;
+    std::function<std::optional<bool>(const platform::FileStat&, std::uint64_t, std::uint64_t,
+                                      bool, bool&, bool&)> check_sqlite;
+};
+
+// Full read-start visibility snapshot across in-process and cross-process disk publications.
+struct DiskVisibilitySnapshot {
+    std::uint64_t disk_start_seq = 0;
+    std::int64_t start_realtime_ns = 0;
+    std::vector<platform::FileStat> preexisting_inflight;
+    std::vector<DiskLayerSnapshot> layers;
+
+    bool was_preexisting_inflight(const platform::FileStat& st) const noexcept
+    {
+        for (const auto& cap : preexisting_inflight)
+            if (platform::same_file_stat(st, cap))
+                return true;
+        return false;
+    }
+
+    const DiskLayerSnapshot* find_layer(const std::string& layer_root) const noexcept
+    {
+        for (const auto& l : layers)
+            if (l.layer_root == layer_root)
+                return &l;
+        return nullptr;
+    }
+};
 // The temporary name a write of `path` is published from: <path>.tmp.<process>.<thread>, two
 // decimal numbers, so an abandoned one is recognisable by name. The process part is a random
 // tag rather than the pid: containers reuse pids while sharing a cache directory, and an
@@ -67,7 +123,8 @@ public:
     // `published_stat` is given, fills it with the post-rename FileStat (including updated
     // ctime) and returns true on success.
     bool publish(bool durable = false, platform::FileStat* published_stat = nullptr,
-                 const std::function<void(const platform::FileStat&)>& before_rename = {})
+                 const std::function<void(const platform::FileStat&)>& before_rename = {},
+                 std::int64_t* published_ns = nullptr)
     {
         if (durable && platform::fsync(fd_)) throw std::system_error(errno, std::generic_category(), "fsync " + tmp_);
         const int fd = fd_;
@@ -80,6 +137,8 @@ public:
             before_rename(pre_stat);
         if (::close(fd)) throw std::system_error(errno, std::generic_category(), "close " + tmp_);
         platform::replace_file(utf8Path(tmp_), utf8Path(path_), durable);
+        if (published_ns)
+            *published_ns = current_realtime_ns();
         tmp_.clear();
         if (published_stat) {
             const int rfd = platform::open_file(utf8Path(path_), O_RDONLY);
@@ -106,6 +165,8 @@ public:
             ::close(fd);
             throw;
         }
+        if (published_ns)
+            *published_ns = current_realtime_ns();
         tmp_.clear();
         if (published_stat)
             stat_ok = platform::fstat(fd, *published_stat) == 0;
@@ -131,6 +192,18 @@ inline void atomic_write(const std::string& path, const std::uint8_t* data, std:
     platform::FileStat st;
     if (file.publish(false, after_publish ? &st : nullptr, before_rename) && after_publish)
         after_publish(st);
+}
+
+inline void atomic_write_published(const std::string& path, const std::uint8_t* data, std::size_t n,
+                                   const std::function<void(const PublishInfo&)>& after_publish = {},
+                                   const std::function<void(const platform::FileStat&)>& before_rename = {})
+{
+    AtomicFile file(path);
+    if (n > 0 && data)
+        file.write(data, n);
+    PublishInfo info{};
+    if (file.publish(false, after_publish ? &info.stat : nullptr, before_rename, &info.rename_ns) && after_publish)
+        after_publish(info);
 }
 
 } // namespace vcr

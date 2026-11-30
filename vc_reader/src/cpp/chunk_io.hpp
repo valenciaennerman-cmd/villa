@@ -202,18 +202,6 @@ inline void hint_willneed(int fd, std::int64_t offset, std::int64_t length)
 #endif
 }
 
-inline bool same_file_stat(const platform::FileStat& a, const platform::FileStat& b) noexcept
-{
-    return a.regular == b.regular &&
-           a.device == b.device &&
-           a.inode == b.inode &&
-           a.size == b.size &&
-           a.modified.seconds == b.modified.seconds &&
-           a.modified.nanoseconds == b.modified.nanoseconds &&
-           a.changed.seconds == b.changed.seconds &&
-           a.changed.nanoseconds == b.changed.nanoseconds;
-}
-
 // LRU of read-only file mappings, so repeated reads of a chunk need no mmap/munmap.
 class MapCache {
 public:

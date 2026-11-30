@@ -370,8 +370,10 @@ OpenedArray& OpenedArray::operator=(OpenedArray&&) noexcept = default;
 
 void OpenedArray::close()
 {
-    if (array)
+    if (array) {
         array->flush();
+        array->close_pub_readers();
+    }
     for (auto& layer : layers)
         layer.lease.reset();
 }

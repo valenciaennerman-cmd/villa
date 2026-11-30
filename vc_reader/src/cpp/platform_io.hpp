@@ -39,6 +39,18 @@ struct FileStat {
     FileTime modified, changed;
 };
 
+inline bool same_file_stat(const FileStat& a, const FileStat& b) noexcept
+{
+    return a.regular == b.regular &&
+           a.device == b.device &&
+           a.inode == b.inode &&
+           a.size == b.size &&
+           a.modified.seconds == b.modified.seconds &&
+           a.modified.nanoseconds == b.modified.nanoseconds &&
+           a.changed.seconds == b.changed.seconds &&
+           a.changed.nanoseconds == b.changed.nanoseconds;
+}
+
 #ifdef _WIN32
 
 // open(2). The descriptor is binary and not inherited, and the file is shared for
@@ -55,6 +67,7 @@ void sync_directory(const std::filesystem::path& directory, const std::string& w
 // MoveFileEx(MOVEFILE_REPLACE_EXISTING); `durable` also waits for the move to reach the disk.
 void replace_file(const std::filesystem::path& from, const std::filesystem::path& to, bool durable);
 int fstat(int fd, FileStat& out);
+int stat_path(const std::filesystem::path& path, FileStat& out);
 const std::uint8_t* map_read(int fd, std::size_t size);
 void unmap(const std::uint8_t* data, std::size_t size);
 // No-op on Windows.
@@ -128,6 +141,25 @@ inline int fstat(int fd, FileStat& out)
     return 0;
 }
 
+inline int stat_path(const std::filesystem::path& path, FileStat& out)
+{
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) return -1;
+#if defined(__APPLE__)
+    out.modified = {static_cast<std::int64_t>(st.st_mtimespec.tv_sec), static_cast<std::int64_t>(st.st_mtimespec.tv_nsec)};
+    out.changed = {static_cast<std::int64_t>(st.st_ctimespec.tv_sec), static_cast<std::int64_t>(st.st_ctimespec.tv_nsec)};
+#else
+    out.modified = {static_cast<std::int64_t>(st.st_mtim.tv_sec), static_cast<std::int64_t>(st.st_mtim.tv_nsec)};
+    out.changed = {static_cast<std::int64_t>(st.st_ctim.tv_sec), static_cast<std::int64_t>(st.st_ctim.tv_nsec)};
+#endif
+    out.size = static_cast<std::int64_t>(st.st_size);
+    out.regular = S_ISREG(st.st_mode);
+    out.directory = S_ISDIR(st.st_mode);
+    out.device = static_cast<std::uint64_t>(st.st_dev);
+    out.inode = static_cast<std::uint64_t>(st.st_ino);
+    return 0;
+}
+
 // A read-only shared mapping of the first `size` bytes of `fd`; nullptr on failure.
 inline const std::uint8_t* map_read(int fd, std::size_t size)
 {
@@ -163,3 +195,7 @@ inline long process_id() { return static_cast<long>(::getpid()); }
 #endif
 
 }  // namespace vcr::platform
+
+namespace vcr {
+using platform::same_file_stat;
+}  // namespace vcr
