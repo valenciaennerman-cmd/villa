@@ -535,7 +535,9 @@ private:
         std::exception_ptr failed;
         try {
             std::lock_guard lock(mutex_);
-            transaction([&] { info.pub_seq = finalize(r, have_stat ? &info.stat : nullptr); });
+            std::uint64_t seq = 0;
+            transaction([&] { seq = finalize(r, have_stat ? &info.stat : nullptr); });
+            info.pub_seq = seq;  // only once committed: a rolled-back sequence names nothing
             bump_generation();
         } catch (...) {
             failed = std::current_exception();
