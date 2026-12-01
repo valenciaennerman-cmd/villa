@@ -111,10 +111,16 @@ struct DiskVisibilitySnapshot {
 // The temporary name a write of `path` is published from: <path>.tmp.<process>.<thread>, two
 // decimal numbers, so an abandoned one is recognisable by name. The process part is a random
 // tag rather than the pid: containers reuse pids while sharing a cache directory, and an
-// interrupted run must not collide with a later writer's temporary.
+// interrupted run must not collide with a later writer's temporary. A forked child draws its
+// own tag: it inherits the parent's, and its forking thread keeps the parent thread's id.
 inline std::string temporary_path(const std::string& path)
 {
-    static const std::uint64_t process = std::random_device{}() | (std::uint64_t(std::random_device{}()) << 32);
+    thread_local long tag_pid = -1;
+    thread_local std::uint64_t process = 0;
+    if (const long pid = platform::process_id(); tag_pid != pid) {
+        process = platform::random_u64();
+        tag_pid = pid;
+    }
     return path + ".tmp." + std::to_string(process) + "." +
            std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id()));
 }

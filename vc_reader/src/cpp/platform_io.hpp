@@ -21,6 +21,9 @@
 #include <sys/file.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/random.h>  // getentropy
+#endif
 #endif
 
 namespace vcr::platform {
@@ -79,6 +82,9 @@ inline void advise_willneed(const std::uint8_t*, std::int64_t, std::int64_t) {}
 int lock_exclusive(int fd, bool wait);
 std::string make_temp_directory(std::string pattern);
 long process_id();
+// 64 bits from the operating system's random source (rand_s, i.e. RtlGenRandom).
+// Throws std::system_error when the source fails.
+std::uint64_t random_u64();
 
 #else
 
@@ -200,6 +206,16 @@ inline std::string make_temp_directory(std::string pattern)
 }
 
 inline long process_id() { return static_cast<long>(::getpid()); }
+
+// 64 bits from the operating system's random source (getentropy(3)): no user-space state, so
+// a forked child never repeats its parent's values. Throws std::system_error when it fails.
+inline std::uint64_t random_u64()
+{
+    std::uint64_t value = 0;
+    if (::getentropy(&value, sizeof value) != 0)
+        throw std::system_error(errno, std::generic_category(), "getentropy");
+    return value;
+}
 
 #endif
 

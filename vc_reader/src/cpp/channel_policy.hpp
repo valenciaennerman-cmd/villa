@@ -181,6 +181,18 @@ inline ContentDigest hash_bytes_128(const std::uint8_t* data, std::size_t len,
     return {h1, h2};
 }
 
+// The one ordering rule of provenance records (L1 and L2 alike): whether publication a came
+// before publication b. Within one publication log (same epoch, both sequenced) the log's
+// sequence decides; otherwise (no log, an index replaced in between) the wall clock right after
+// each rename does, which is best effort. A record never replaces one of a later publication.
+inline bool publication_precedes(std::uint64_t epoch_a, std::uint64_t seq_a, std::int64_t ns_a,
+                                 std::uint64_t epoch_b, std::uint64_t seq_b, std::int64_t ns_b) noexcept
+{
+    if (epoch_a != 0 && epoch_a == epoch_b && seq_a != 0 && seq_b != 0)
+        return seq_a < seq_b;
+    return ns_a < ns_b;
+}
+
 #if !defined(_WIN32) && (defined(__GNUC__) || defined(__clang__))
 #define VCR_PROCESS_SHARED __attribute__((visibility("default")))
 #else
@@ -205,6 +217,8 @@ class VCR_PROCESS_SHARED DiskProvenanceRegistry {
         bool has_content_hash = false;
         ContentDigest content_hash{0, 0};
         ProvenancePtr provenance;
+        std::uint64_t pub_epoch_id = 0, pub_seq = 0;  // the publication it describes
+        std::int64_t published_ns = 0;
     };
     static constexpr std::size_t kMaxEntries = 8192;
 
@@ -252,23 +266,31 @@ public:
         return *reg;
     }
 
+    // Keeps the entry of a later publication (publication_precedes) at this key.
     void record(const platform::FileStat& st, std::string shard_path, std::string chunk_key,
                 bool is_missing, ProvenancePtr provenance,
-                bool has_content_hash = false, ContentDigest content_hash = {0, 0})
+                bool has_content_hash = false, ContentDigest content_hash = {0, 0},
+                std::uint64_t pub_epoch_id = 0, std::uint64_t pub_seq = 0, std::int64_t published_ns = 0)
     {
         if (!provenance || !provenance->valid)
             return;
         auto key = make_key(st.device, st.inode, shard_path, chunk_key, is_missing,
                             has_content_hash ? &content_hash : nullptr);
         std::lock_guard lock(mutex_);
+        if (const auto* cur = entries_.get(key);
+            cur && publication_precedes(pub_epoch_id, pub_seq, published_ns,
+                                        cur->pub_epoch_id, cur->pub_seq, cur->published_ns))
+            return;
         entries_.put(key, Entry{st.device, st.inode, st.size, st.modified, st.changed,
                                 std::move(shard_path), std::move(chunk_key), is_missing,
-                                has_content_hash, content_hash, std::move(provenance)}, 1);
+                                has_content_hash, content_hash, std::move(provenance),
+                                pub_epoch_id, pub_seq, published_ns}, 1);
     }
 
     ProvenancePtr lookup(const platform::FileStat& st, const std::string& shard_path,
                          const std::string& chunk_key, bool is_missing,
-                         const ContentDigest* content_hash = nullptr)
+                         const ContentDigest* content_hash = nullptr,
+                         std::uint64_t* pub_epoch_id = nullptr, std::uint64_t* pub_seq = nullptr)
     {
         if (st.inode == 0 && !is_missing && !content_hash)
             return {};
@@ -290,6 +312,8 @@ public:
             return {};
         if (content_hash && (!rec->has_content_hash || rec->content_hash != *content_hash))
             return {};
+        if (pub_epoch_id) *pub_epoch_id = rec->pub_epoch_id;
+        if (pub_seq) *pub_seq = rec->pub_seq;
         return rec->provenance;
     }
 };
@@ -758,11 +782,10 @@ public:
                        (st.inode != 0 || !has_content_hash ||
                         (r.has_content_hash && r.content_hash == content_hash));
             };
-            // Monotonic secondary guard: never replace a record carrying a strictly newer
-            // publication sequence in the same log epoch.
+            // Never replace the record of a later publication (the rule L1 applies too).
             for (const auto& r : records)
-                if (same_slot(r) && pub_epoch_id != 0 && r.pub_epoch_id == pub_epoch_id &&
-                    pub_seq != 0 && r.pub_seq > pub_seq)
+                if (same_slot(r) && publication_precedes(pub_epoch_id, pub_seq, published_ns,
+                                                         r.pub_epoch_id, r.pub_seq, r.published_ns))
                     return;
             std::erase_if(records, same_slot);
             Record next;
@@ -878,6 +901,10 @@ public:
     }
 };
 
+// Records which remote revision a cache publication's bytes came from, in L1 and L2, both
+// ordered by publication_precedes. A publication its log does not name (finalize failed, or a
+// later publication reusing the inode took its row: pub_seq 0 under a log) is not recorded:
+// its file is unprovenanced, which only costs a refetch when a read must verify it.
 inline void record_disk_provenance(const std::string& layer_root, const std::string& target_path,
                                    const PublishInfo& info,
                                    const std::string& shard_path, const std::string& chunk_key,
@@ -887,9 +914,12 @@ inline void record_disk_provenance(const std::string& layer_root, const std::str
 {
     if (!provenance || !provenance->valid)
         return;
+    if (info.pub_epoch_id != 0 && info.pub_seq == 0)
+        return;
     const std::int64_t pub_ns = info.rename_ns != 0 ? info.rename_ns : current_realtime_ns();
     DiskProvenanceRegistry::instance().record(
-        info.stat, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash);
+        info.stat, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
+        info.pub_epoch_id, info.pub_seq, pub_ns);
     DiskProvenanceStore::record(
         layer_root, info.stat, shard_path, chunk_key, is_missing, provenance, has_content_hash, content_hash,
         pub_ns, free_space_ok, target_path, info.pub_epoch_id, info.pub_seq);
@@ -908,19 +938,32 @@ inline void record_disk_provenance(const std::string& layer_root, const platform
                            provenance, has_content_hash, content_hash, free_space_ok);
 }
 
+// is_publication(st, epoch, seq): whether the layer's publication log names `st` as that
+// publication (SqlitePubReader::is_publication). A record whose publication it does not name
+// describes an earlier or later file that shared `st`'s identity, and is not returned.
+using PublicationCheck = std::function<bool(const platform::FileStat&, std::uint64_t, std::uint64_t)>;
+
 inline ProvenancePtr lookup_disk_provenance(const std::string& layer_root, const platform::FileStat& st,
                                             const std::string& shard_path, const std::string& chunk_key,
-                                            bool is_missing, const ContentDigest* content_hash)
+                                            bool is_missing, const ContentDigest* content_hash,
+                                            const PublicationCheck& is_publication = {})
 {
     if (shard_path.empty())
         return {};
-    if (auto prov = DiskProvenanceRegistry::instance().lookup(st, shard_path, chunk_key, is_missing, content_hash))
+    std::uint64_t epoch = 0, seq = 0;
+    if (auto prov = DiskProvenanceRegistry::instance().lookup(st, shard_path, chunk_key, is_missing, content_hash,
+                                                              &epoch, &seq);
+        prov && (!is_publication || is_publication(st, epoch, seq)))
         return prov;
-    auto prov = DiskProvenanceStore::lookup(layer_root, st, shard_path, chunk_key, is_missing, content_hash);
-    if (prov && prov->valid)
-        DiskProvenanceRegistry::instance().record(st, shard_path, chunk_key, is_missing, prov,
-                                                  content_hash != nullptr,
-                                                  content_hash ? *content_hash : ContentDigest{0, 0});
+    auto found = DiskProvenanceStore::lookup_with_time(layer_root, st, shard_path, chunk_key, is_missing, content_hash);
+    auto& prov = found.provenance;
+    if (!prov || !prov->valid ||
+        (is_publication && !is_publication(st, found.pub_epoch_id, found.pub_seq)))
+        return {};
+    DiskProvenanceRegistry::instance().record(st, shard_path, chunk_key, is_missing, prov,
+                                              content_hash != nullptr,
+                                              content_hash ? *content_hash : ContentDigest{0, 0},
+                                              found.pub_epoch_id, found.pub_seq, found.published_ns);
     return prov;
 }
 
@@ -929,11 +972,13 @@ inline ProvenancePtr lookup_disk_provenance(const std::string& layer_root, const
 //  1. Visible at the snapshot although its publication was still pending: pre-existing, unless
 //     a later publication has since reused its inode (evicted, then same size).
 //  2. Pending at the snapshot and not visible then: renamed after it.
-//  3. The layer's publication log decides any file a library writer published (exact; no clock).
+//  3. The layer's publication log decides any file a library writer published (exact; no clock):
+//     a row describes a file while size, mtime and ctime are the ones its finalize recorded.
 //  4. A file no log describes was written without the protocol (an older version, another
-//     tool) or before the log existed: pre-existing unless its ctime is after the snapshot's
-//     wall clock (best effort; see docs/source-reading.md). Rows trimmed after the snapshot
-//     make every undescribed file fail closed.
+//     tool) or before the log existed: post-snapshot if it took the inode of a publication
+//     after the snapshot, else pre-existing unless its ctime is after the snapshot's wall clock
+//     (best effort; see docs/source-reading.md). Rows trimmed after the snapshot make every
+//     undescribed file fail closed.
 inline bool disk_entry_published_after(const std::string& layer_root, const platform::FileStat& st,
                                        const std::string& /*shard_path*/, const std::string& /*chunk_key*/,
                                        bool /*is_missing*/, const DiskVisibilitySnapshot& snap)

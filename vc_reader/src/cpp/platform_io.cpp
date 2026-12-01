@@ -2,6 +2,9 @@
 // inline in the header, so this file is empty there.
 #ifdef _WIN32
 
+#define _CRT_RAND_S  // rand_s, before the first <stdlib.h>
+#include <stdlib.h>
+
 #include "platform_io.hpp"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -267,6 +270,16 @@ std::string make_temp_directory(std::string pattern)
 }
 
 long process_id() { return static_cast<long>(::_getpid()); }
+
+std::uint64_t random_u64()
+{
+    unsigned int low = 0, high = 0;
+    if (const errno_t error = ::rand_s(&low); error != 0)
+        throw std::system_error(error, std::generic_category(), "rand_s");
+    if (const errno_t error = ::rand_s(&high); error != 0)
+        throw std::system_error(error, std::generic_category(), "rand_s");
+    return (static_cast<std::uint64_t>(high) << 32) | low;
+}
 
 }  // namespace vcr::platform
 

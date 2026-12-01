@@ -258,8 +258,13 @@ commits, fails or is killed; the row's reservation token tells it apart from a
 later publication that reuses its inode after an eviction) or finalized at or
 before the snapshot's sequence;
 it was published after the snapshot if its row is still pending and it was not
-at its target, or finalized later. Readers never wait for writers, and no wall
-clock decides any file the log describes. A writer that dies between rename and
+at its target, or finalized later. A finalized row describes a file only while
+the file keeps the size, mtime and ctime the finalize recorded: another file on
+that inode (written outside the log after the logged file was evicted) is not
+that publication. Readers never wait for writers, and no wall clock decides any
+file the log describes. Reservation and generation tokens come from the
+operating system's random source on every call, so forked processes never
+repeat each other's; each process also names its own temporary files. A writer that dies between rename and
 finalize leaves a pending row; whichever process next opens the root's index
 finalizes it (rows are finalized, never deleted, once their file may be
 visible). A temporary file left by a writer that died before its rename is
@@ -267,10 +272,19 @@ removed by that recovery after a day, which bounds pending rows by the writes in
 flight. Finalized rows are trimmed beyond 8192; a read whose snapshot predates
 trimmed rows treats every file the log does not name as published after it.
 
-Only writers of this version use the log. A file the log does not name (written
-by an older version or another tool, before the log existed, or on a filesystem
-without file identities) counts as pre-existing unless its ctime is after the
-snapshot: best effort only, since filesystem timestamps can be coarse. A cache
+Only writers of this version use the log. A file the log does not name or
+describe (written by an older version or another tool, before the log existed,
+or on a filesystem without file identities) counts as pre-existing unless its
+ctime is after the snapshot, or it reuses the inode of a file published after
+the snapshot: best effort only, since filesystem timestamps can be coarse.
+
+A cached file a read did not see at its snapshot is used only with a record of
+the remote revision its bytes came from. Records are ordered by publication
+(the log's sequence, else the rename time), so a delayed record never replaces
+a later publication's; a publication the log does not name (its finalize failed,
+or a later one took its inode) records nothing; and such a file is used only
+with the record of the publication the log names for it. A file without a usable
+record is fetched again. A cache
 root without an index at the snapshot treats everything a later index records as
 published after it. Replacing or deleting the index during a read makes the read
 treat later-published files as unverified (it refetches or raises). Cache

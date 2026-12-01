@@ -398,6 +398,30 @@ public:
             r.reset();
     }
 
+    // The recorded provenance of cache file `st` of layer `li`. When it is to verify a file a
+    // read did not see at its snapshot (`verifying`), only if it was recorded for the publication
+    // the layer's log names for this file (lookup_disk_provenance); pre-existing files, whose
+    // provenance is only carried along, skip that log lookup.
+    ProvenancePtr layer_provenance(std::size_t li, const platform::FileStat& st, const std::string& shard_path,
+                                   const std::string& k, bool is_missing, const ContentDigest* digest,
+                                   bool verifying = true) const
+    {
+        if (!verifying)
+            return lookup_disk_provenance(spec_.layers[li].root, st, shard_path, k, is_missing, digest);
+        std::shared_ptr<SqlitePubReader> reader;
+        {
+            std::lock_guard lock(pub_readers_mutex_);
+            if (li < layer_pub_readers_.size())
+                reader = layer_pub_readers_[li];
+        }
+        PublicationCheck check;
+        if (reader)
+            check = [&reader](const platform::FileStat& s, std::uint64_t epoch, std::uint64_t seq) {
+                return reader->is_publication(s, epoch, seq);
+            };
+        return lookup_disk_provenance(spec_.layers[li].root, st, shard_path, k, is_missing, digest, check);
+    }
+
     std::size_t pending_writes() { return writes_ ? writes_->outstanding() : 0; }
 
     // While one is alive, a full write queue makes reads wait instead of dropping
@@ -1947,7 +1971,8 @@ private:
                                                        session->disk_visibility))
                             return chunk_result(false);
                         auto disk_prov = !shard_path.empty()
-                            ? lookup_disk_provenance(layer.root, mst, shard_path, k, true, nullptr)
+                            ? layer_provenance(li, mst, shard_path, k, true, nullptr,
+                                               (during_session && session) || skip_unprovenanced)
                             : ProvenancePtr{};
                         if (during_session && session && (!disk_prov || !disk_prov->valid))
                             continue;
@@ -1978,7 +2003,7 @@ private:
                 if (require_verified_disk) {
                     auto raw = read_whole(file.fd(), path);
                     const auto digest = hash_bytes_128(raw.data(), raw.size());
-                    disk_prov = lookup_disk_provenance(layer.root, st, shard_path, k, false, &digest);
+                    disk_prov = layer_provenance(li, st, shard_path, k, false, &digest);
                     if (!disk_prov || !disk_prov->valid)
                         continue;
                     if (codecs_[li] == Codec::Delta3d && !layer.allow_lossy) {
@@ -2527,6 +2552,7 @@ private:
                                    bool require_provenance = false)
     {
         const LayerSpec& l = spec_.layers[li];
+        const bool verifying = (check_session && session) || require_provenance;
         const std::string path = l.root + "/" + k;
         File f = File::open_read(path);
         if (f) {
@@ -2540,7 +2566,7 @@ private:
                 ProvenancePtr prov;
                 if (!shard_path.empty()) {
                     const auto digest = hash_bytes_128(data.data(), data.size());
-                    prov = lookup_disk_provenance(l.root, st, shard_path, k, false, &digest);
+                    prov = layer_provenance(li, st, shard_path, k, false, &digest, verifying);
                 }
                 if (require_provenance && (!prov || !prov->valid))
                     return {};
@@ -2567,7 +2593,7 @@ private:
                 if (!mst.regular)
                     return {};
                 auto prov = !shard_path.empty()
-                    ? lookup_disk_provenance(l.root, mst, shard_path, k, true, nullptr)
+                    ? layer_provenance(li, mst, shard_path, k, true, nullptr, verifying)
                     : ProvenancePtr{};
                 if (require_provenance && (!prov || !prov->valid))
                     return {};
@@ -3097,7 +3123,7 @@ private:
                             continue;
                         }
                         const auto digest = hash_bytes_128(m->data, m->size);
-                        auto prov = lookup_disk_provenance(l.root, st, sp, k, false, &digest);
+                        auto prov = layer_provenance(li, st, sp, k, false, &digest);
                         if (verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
                             continue;
                         apply_raw_mapping(m, fresh, path, w, out_strides, op, output);
@@ -3118,7 +3144,7 @@ private:
                         continue;
                     }
                     const auto digest = hash_bytes_128(verified_scratch.data(), chunk_bytes_);
-                    auto prov = lookup_disk_provenance(l.root, st, sp, k, false, &digest);
+                    auto prov = layer_provenance(li, st, sp, k, false, &digest);
                     if (verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
                         continue;
                     for (const auto& p : w.pieces)
@@ -3143,7 +3169,7 @@ private:
                     if (!mst.regular)
                         continue;
                     auto prov = !sp.empty()
-                        ? lookup_disk_provenance(l.root, mst, sp, k, true, nullptr)
+                        ? layer_provenance(li, mst, sp, k, true, nullptr)
                         : ProvenancePtr{};
                     if (verify_during_session_provenance(prov, session) == CacheVerdict::Bypass)
                         continue;

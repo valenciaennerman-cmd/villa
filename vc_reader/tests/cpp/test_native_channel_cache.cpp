@@ -9,6 +9,7 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <sstream>
@@ -1556,6 +1557,163 @@ int main()
                             "inode-0 record of B's bytes survives A's delayed record");
                     auto l2a = vcr::DiskProvenanceStore::lookup(dir0.string(), st0, sp, "0", false, &da);
                     require(l2a && l2a->etag == "\"revA\"", "A's record matches only A's bytes");
+                }
+            }
+
+            // P8.3) Another writer's file on a logged inode is judged by its ctime; provenance
+            //       records are ordered by publication and bound to the publication the log names;
+            //       tokens and temporaries stay distinct across fork().
+            {
+                const auto p83_root = root / "p83-log";
+                const auto p83_layer = p83_root / "arr";
+                fs::create_directories(p83_layer);
+                const std::array<std::uint8_t, 4> four{1, 2, 3, 4}, other{9, 9, 9, 9};
+                vcr::DiskCache dc(p83_root.string(), -1);
+                const auto db = dc.db_path();
+                const auto rewrite_in_place = [](const std::string& path, const std::array<std::uint8_t, 4>& bytes) {
+                    std::ofstream out(path, std::ios::binary | std::ios::trunc);  // same inode, new times
+                    out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                };
+
+                // A file the log does not describe (same device, inode and size as a logged row,
+                // other times: written by an older version or another tool) is pre-existing only
+                // when its ctime does not follow the snapshot; the stale row never overrides that.
+                {
+                    const auto c0 = (p83_layer / "0").string();
+                    vcr::platform::FileStat logged{}, foreign{};
+                    dc.write(c0, four.data(), four.size(), false, [&](const vcr::platform::FileStat& s) { logged = s; });
+                    const auto snap = read_snapshot(p83_layer, db);
+                    require(!vcr::disk_entry_published_after(p83_layer.string(), logged, "", "", false, snap),
+                            "a logged file finalized before the snapshot is pre-existing");
+                    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                    rewrite_in_place(c0, other);
+                    require(vcr::platform::stat_path(vcr::utf8Path(c0), foreign) == 0 &&
+                            foreign.inode == logged.inode && foreign.size == logged.size, "same identity, other times");
+                    require(vcr::disk_entry_published_after(p83_layer.string(), foreign, "", "", false, snap),
+                            "a stranger on a logged inode written after the snapshot is post-snapshot");
+                    auto early = snap;
+                    early.start_realtime_ns = foreign.changed.seconds * 1000000000LL + foreign.changed.nanoseconds;
+                    require(!vcr::disk_entry_published_after(p83_layer.string(), foreign, "", "", false, early),
+                            "a stranger whose ctime does not follow the snapshot is pre-existing (best effort)");
+                    // Logged after the snapshot, then replaced in place: post whatever the clock says.
+                    const auto c1 = (p83_layer / "1").string();
+                    auto late = read_snapshot(p83_layer, db);
+                    dc.write(c1, four.data(), four.size());
+                    rewrite_in_place(c1, other);
+                    vcr::platform::FileStat c1st{};
+                    require(vcr::platform::stat_path(vcr::utf8Path(c1), c1st) == 0, "c1 stat");
+                    late.start_realtime_ns = std::numeric_limits<std::int64_t>::max();
+                    require(vcr::disk_entry_published_after(p83_layer.string(), c1st, "", "", false, late),
+                            "a stranger on the inode of a publication after the snapshot is post-snapshot");
+                }
+
+                // Provenance: one ordering rule (log sequence, else rename time) in L1 and L2, no
+                // record for a publication the log does not name, and lookups bound to the
+                // publication the log names for the file.
+                {
+                    const std::string sp = "http://127.0.0.1:9/p83/c/0";
+                    const auto c2 = (p83_layer / "2").string();
+                    vcr::PublishInfo info{};
+                    dc.write_published(c2, four.data(), four.size(), false, [&](const vcr::PublishInfo& i) { info = i; });
+                    require(info.pub_epoch_id != 0 && info.pub_seq != 0, "a finalized publication is sequenced");
+                    const auto dg = vcr::hash_bytes_128(four.data(), four.size());
+                    auto pa = make_prov(sp, "\"revA\"", 64), pb = make_prov(sp, "\"revB\"", 64), pc = make_prov(sp, "\"revC\"", 64);
+                    auto newer = info, older = info, unnamed = info;
+                    older.pub_seq = info.pub_seq - 1;
+                    unnamed.pub_seq = 0;
+                    vcr::record_disk_provenance(p83_layer.string(), c2, info, sp, "2", false, pb, true, dg);
+                    vcr::record_disk_provenance(p83_layer.string(), c2, older, sp, "2", false, pa, true, dg);    // delayed
+                    vcr::record_disk_provenance(p83_layer.string(), c2, unnamed, sp, "2", false, pc, true, dg);  // finalize failed
+                    auto l1 = vcr::DiskProvenanceRegistry::instance().lookup(info.stat, sp, "2", false, &dg);
+                    auto l2 = vcr::DiskProvenanceStore::lookup(p83_layer.string(), info.stat, sp, "2", false, &dg);
+                    require(l1 && l1->etag == "\"revB\"" && l2 && l2->etag == "\"revB\"",
+                            "a delayed or unfinalized record never replaces a later publication's, in L1 or L2");
+                    auto reader = std::make_shared<vcr::SqlitePubReader>(db);
+                    const vcr::PublicationCheck check = [&](const vcr::platform::FileStat& s, std::uint64_t e, std::uint64_t q) {
+                        return reader->is_publication(s, e, q);
+                    };
+                    auto bound = vcr::lookup_disk_provenance(p83_layer.string(), info.stat, sp, "2", false, &dg, check);
+                    require(bound && bound->etag == "\"revB\"", "the record of the publication the log names is used");
+                    // A later publication took the inode (same identity within one timestamp tick):
+                    // the row now names another sequence, so the old record describes nothing here.
+                    sqlite3* conn = nullptr;
+                    require(sqlite3_open_v2(db.string().c_str(), &conn, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "open log");
+                    sqlite3_busy_timeout(conn, 10000);
+                    require(sqlite3_exec(conn, ("UPDATE pub_inodes SET pub_seq=pub_seq+1000 WHERE inode=" +
+                                                std::to_string(info.stat.inode)).c_str(), nullptr, nullptr, nullptr) == SQLITE_OK,
+                            "move the row to a later publication");
+                    sqlite3_close(conn);
+                    require(!vcr::lookup_disk_provenance(p83_layer.string(), info.stat, sp, "2", false, &dg, check),
+                            "a record of an earlier publication on the same identity is not returned");
+                    newer.pub_seq = info.pub_seq + 1000;
+                    vcr::record_disk_provenance(p83_layer.string(), c2, newer, sp, "2", false, pc, true, dg);
+                    auto rebound = vcr::lookup_disk_provenance(p83_layer.string(), info.stat, sp, "2", false, &dg, check);
+                    require(rebound && rebound->etag == "\"revC\"", "the later publication's own record is used");
+                    // Without a log sequence (no log at the writer) the rename time orders records.
+                    vcr::platform::FileStat st0{};
+                    st0.regular = true;
+                    st0.size = 4;
+                    st0.modified = st0.changed = {1700000300, 0};
+                    vcr::PublishInfo nb{st0, 2000, 0, 0}, na{st0, 1000, 0, 0};
+                    const auto d0 = p83_root / "nolog";
+                    fs::create_directories(d0);
+                    vcr::record_disk_provenance(d0.string(), "", nb, sp, "3", false, pb, true, dg);
+                    vcr::record_disk_provenance(d0.string(), "", na, sp, "3", false, pa, true, dg);
+                    auto n1 = vcr::DiskProvenanceRegistry::instance().lookup(st0, sp, "3", false, &dg);
+                    auto n2 = vcr::DiskProvenanceStore::lookup(d0.string(), st0, sp, "3", false, &dg);
+                    require(n1 && n1->etag == "\"revB\"" && n2 && n2->etag == "\"revB\"",
+                            "without a log the later rename's record survives in L1 and L2");
+                }
+
+                // fork(): reservation tokens, generation tokens and temporary names of two children
+                // forked after their parent drew its own are all distinct.
+                {
+                    dc.write((p83_layer / "seed").string(), four.data(), four.size());
+                    const auto parent_tmp = vcr::temporary_path((p83_layer / "t").string());
+                    std::int64_t got[2][3] = {};
+                    std::string tmps[2];
+                    for (int c = 0; c < 2; ++c) {
+                        int fds[2];
+                        require(::pipe(fds) == 0, "pipe");
+                        const pid_t pid = ::fork();
+                        require(pid >= 0, "fork");
+                        if (pid == 0) {
+                            ::close(fds[0]);
+                            std::int64_t msg[3] = {0, 0, 0};
+                            char tmp[512] = {};
+                            try {
+                                vcr::DiskCache child(p83_root.string(), -1);
+                                vcr::PublishInfo pi{};
+                                const auto name = (p83_layer / ("child" + std::to_string(c))).string();
+                                child.write_published(name, four.data(), four.size(), false,
+                                                      [&](const vcr::PublishInfo& i) { pi = i; });
+                                msg[0] = log_number(child.db_path(), ("SELECT token FROM pub_inodes WHERE inode=" +
+                                                                      std::to_string(pi.stat.inode)).c_str());
+                                std::ifstream g(child.db_path().string() + "-pub", std::ios::binary);
+                                g.read(reinterpret_cast<char*>(&msg[1]), sizeof msg[1]);
+                                msg[2] = static_cast<std::int64_t>(pi.pub_seq);
+                                std::snprintf(tmp, sizeof tmp, "%s", vcr::temporary_path((p83_layer / "t").string()).c_str());
+                            } catch (...) {}
+                            (void)!::write(fds[1], msg, sizeof msg);
+                            (void)!::write(fds[1], tmp, sizeof tmp);
+                            ::close(fds[1]);
+                            _exit(0);
+                        }
+                        ::close(fds[1]);
+                        char tmp[512] = {};
+                        require(::read(fds[0], got[c], sizeof got[c]) == sizeof got[c] &&
+                                ::read(fds[0], tmp, sizeof tmp) == sizeof tmp, "child report");
+                        ::close(fds[0]);
+                        int status = 0;
+                        ::waitpid(pid, &status, 0);
+                        tmps[c] = tmp;
+                    }
+                    require(got[0][0] != 0 && got[1][0] != 0 && got[0][0] != got[1][0],
+                            "forked children draw distinct reservation tokens");
+                    require(got[0][1] != 0 && got[1][1] != 0 && got[0][1] != got[1][1],
+                            "forked children stamp distinct generation tokens");
+                    require(!tmps[0].empty() && tmps[0] != tmps[1] && tmps[0] != parent_tmp && tmps[1] != parent_tmp,
+                            "forked children use temporaries of their own");
                 }
             }
         }
