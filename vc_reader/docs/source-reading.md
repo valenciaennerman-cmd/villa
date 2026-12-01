@@ -254,7 +254,9 @@ it allows, the writer stamps a fresh token into `.vc_reader_cache.sqlite3-pub`.
 A read's snapshot reads that token and then, in one read transaction, the
 sequence and the pending rows, and stats each pending target. A file is
 pre-existing if it was at its target during that snapshot (whenever its finalize
-commits, fails or is killed) or finalized at or before the snapshot's sequence;
+commits, fails or is killed; the row's reservation token tells it apart from a
+later publication that reuses its inode after an eviction) or finalized at or
+before the snapshot's sequence;
 it was published after the snapshot if its row is still pending and it was not
 at its target, or finalized later. Readers never wait for writers, and no wall
 clock decides any file the log describes. A writer that dies between rename and

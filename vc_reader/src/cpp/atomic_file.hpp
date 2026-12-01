@@ -48,6 +48,15 @@ struct DiskLayerSnapshot {
     std::uint64_t sqlite_start_seq = 0;
     std::function<std::optional<bool>(const platform::FileStat&, std::uint64_t, std::uint64_t,
                                       bool, bool&, bool&)> check_sqlite;
+    // same_publication(st, token): whether `st` is still the publication reserved as `token`
+    // that the snapshot saw at its target (see SqlitePubReader::same_publication).
+    std::function<bool(const platform::FileStat&, std::int64_t)> same_publication;
+};
+
+// A file seen at its pending target during the snapshot, with its reservation token.
+struct InflightCapture {
+    platform::FileStat st{};
+    std::int64_t token = 0;
 };
 
 // Which cache files a read may trust without verification: those visible when it started.
@@ -58,19 +67,27 @@ struct DiskLayerSnapshot {
 //   files were not visible yet: if a read meets one, it was renamed after the snapshot.
 struct DiskVisibilitySnapshot {
     std::int64_t start_realtime_ns = 0;
-    std::vector<platform::FileStat> preexisting_inflight;
+    std::vector<InflightCapture> preexisting_inflight;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pending_unseen;
     std::vector<DiskLayerSnapshot> layers;
 
-    // Identity (device, inode, size): a rename never changes it, unlike a ctime.
-    bool was_preexisting_inflight(const platform::FileStat& st) const noexcept
+    // Identity (device, inode, size) and the ctime the snapshot saw (nothing changes a published
+    // file's ctime; a non-participating writer reusing the inode almost always does). A
+    // participant reusing the inode is told apart by its reservation (same_publication).
+    const InflightCapture* find_preexisting_inflight(const platform::FileStat& st) const noexcept
     {
         if (st.inode == 0)
-            return false;
+            return nullptr;
         for (const auto& cap : preexisting_inflight)
-            if (st.device == cap.device && st.inode == cap.inode && st.size == cap.size)
-                return true;
-        return false;
+            if (st.device == cap.st.device && st.inode == cap.st.inode && st.size == cap.st.size &&
+                st.changed.seconds == cap.st.changed.seconds && st.changed.nanoseconds == cap.st.changed.nanoseconds)
+                return &cap;
+        return nullptr;
+    }
+
+    bool was_preexisting_inflight(const platform::FileStat& st) const noexcept
+    {
+        return find_preexisting_inflight(st) != nullptr;
     }
 
     bool was_pending_unseen(const platform::FileStat& st) const noexcept

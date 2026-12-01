@@ -962,11 +962,13 @@ public:
         std::uint64_t evicted_max_seq = 0;
     };
 
-    // A pending publication at snapshot time: its target is statted by the reader.
+    // A pending publication at snapshot time: its target is statted by the reader. `token`
+    // names the reservation, so a later publication reusing the inode is not mistaken for it.
     struct Pending {
         std::uint64_t device = 0;
         std::uint64_t inode = 0;
         std::string target;
+        std::int64_t token = 0;
     };
 
     // pub_state and every pending row from one read transaction (one consistent point of the
@@ -1021,7 +1023,8 @@ public:
                             if (t)
                                 out.pending.push_back({static_cast<std::uint64_t>(sqlite3_column_int64(stmt_pending_, 0)),
                                                        static_cast<std::uint64_t>(sqlite3_column_int64(stmt_pending_, 1)),
-                                                       reinterpret_cast<const char*>(t)});
+                                                       reinterpret_cast<const char*>(t),
+                                                       sqlite3_column_int64(stmt_pending_, 3)});
                         }
                         sqlite3_reset(stmt_pending_);
                         if (rc != SQLITE_DONE)
@@ -1105,6 +1108,46 @@ public:
         return std::nullopt;
     }
 
+    // Whether `st`, seen at its pending target during the snapshot under reservation `token`,
+    // is still that publication. After an eviction a later publication can reuse the inode
+    // with the same size; it reserved anew (another token, a new generation). False (another
+    // publication, or the log cannot tell) makes the caller treat `st` as published after.
+    bool same_publication(const platform::FileStat& st, std::int64_t token, std::uint64_t start_epoch,
+                          std::uint64_t start_seq, std::int64_t snapshot_generation)
+    {
+        std::lock_guard lock(mutex_);
+        if (!ensure_open_locked(false))
+            return false;
+        if (snapshot_generation != kUnknownGeneration && read_generation_locked() == snapshot_generation)
+            return true;  // no reservation since the snapshot: nothing reused the inode
+        platform::FileStat now{};
+        if (platform::stat_path(db_path_, now) != 0 || now.device != db_id_.device || now.inode != db_id_.inode)
+            return false;
+        bool have_row = false;
+        std::int64_t row_token = 0;
+        State cur{};
+        const bool ok = read_txn_locked([&] {
+            sqlite3_reset(stmt_lookup_);
+            sqlite3_bind_int64(stmt_lookup_, 1, static_cast<std::int64_t>(st.device));
+            sqlite3_bind_int64(stmt_lookup_, 2, static_cast<std::int64_t>(st.inode));
+            const int rc = sqlite3_step(stmt_lookup_);
+            if (rc == SQLITE_ROW) {
+                have_row = true;
+                row_token = sqlite3_column_int64(stmt_lookup_, 2);
+            }
+            sqlite3_reset(stmt_lookup_);
+            if (rc != SQLITE_ROW && rc != SQLITE_DONE)
+                return false;
+            cur = read_state_locked();
+            return cur.valid;
+        });
+        if (!ok || cur.epoch_id != start_epoch)
+            return false;
+        if (have_row)
+            return row_token == token;
+        return cur.evicted_max_seq <= start_seq;  // its row was trimmed: a reuse would have a row
+    }
+
 private:
     void close_locked()
     {
@@ -1162,8 +1205,8 @@ private:
             return sqlite3_prepare_v2(db_, sql, -1, stmt, nullptr) == SQLITE_OK;
         };
         if (!prepare("SELECT epoch_id,seq,evicted_max_seq FROM pub_state WHERE id=1", &stmt_state_) ||
-            !prepare("SELECT size,pub_seq FROM pub_inodes WHERE device=? AND inode=?", &stmt_lookup_) ||
-            !prepare("SELECT device,inode,target FROM pub_inodes WHERE pub_seq=0", &stmt_pending_)) {
+            !prepare("SELECT size,pub_seq,token FROM pub_inodes WHERE device=? AND inode=?", &stmt_lookup_) ||
+            !prepare("SELECT device,inode,target,token FROM pub_inodes WHERE pub_seq=0", &stmt_pending_)) {
             close_locked();  // no publication log here (yet): an older index or a foreign file
             return false;
         }
@@ -1240,10 +1283,14 @@ inline void snapshot_layer(const std::string& layer_root, const std::shared_ptr<
             platform::FileStat cur{};
             if (platform::stat_path(utf8Path(p.target), cur) == 0 && cur.regular &&
                 cur.device == p.device && cur.inode == p.inode)
-                vis.preexisting_inflight.push_back(cur);
+                vis.preexisting_inflight.push_back({cur, p.token});
             else
                 vis.pending_unseen.emplace_back(p.device, p.inode);
         }
+        ls.same_publication = [reader, gen = snap.generation, epoch = snap.state.epoch_id,
+                               seq = snap.state.seq](const platform::FileStat& st, std::int64_t token) {
+            return reader->same_publication(st, token, epoch, seq, gen);
+        };
         ls.check_sqlite = [reader, gen = snap.generation](
                 const platform::FileStat& st, std::uint64_t epoch, std::uint64_t start_seq,
                 bool force_lookup, bool& evicted_after, bool& unchanged) {

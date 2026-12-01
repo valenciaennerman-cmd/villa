@@ -926,7 +926,8 @@ inline ProvenancePtr lookup_disk_provenance(const std::string& layer_root, const
 
 // Whether the cache file `st` (fstat of the descriptor the read uses) became visible after the
 // read's snapshot, i.e. whether the read must verify its provenance instead of trusting it.
-//  1. Visible at the snapshot although its publication was still pending: pre-existing.
+//  1. Visible at the snapshot although its publication was still pending: pre-existing, unless
+//     a later publication has since reused its inode (evicted, then same size).
 //  2. Pending at the snapshot and not visible then: renamed after it.
 //  3. The layer's publication log decides any file a library writer published (exact; no clock).
 //  4. A file no log describes was written without the protocol (an older version, another
@@ -937,8 +938,10 @@ inline bool disk_entry_published_after(const std::string& layer_root, const plat
                                        const std::string& /*shard_path*/, const std::string& /*chunk_key*/,
                                        bool /*is_missing*/, const DiskVisibilitySnapshot& snap)
 {
-    if (snap.was_preexisting_inflight(st))
-        return false;
+    if (const auto* cap = snap.find_preexisting_inflight(st)) {
+        const auto* layer = snap.find_layer(layer_root);
+        return layer && layer->same_publication && !layer->same_publication(st, cap->token);
+    }
     if (snap.was_pending_unseen(st))
         return true;
     const std::int64_t changed_ns = st.changed.seconds * 1000000000LL + st.changed.nanoseconds;

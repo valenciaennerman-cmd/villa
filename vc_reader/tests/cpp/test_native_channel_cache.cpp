@@ -53,7 +53,7 @@ void require(bool condition, const char* message)
 // separate connection as another process would). The real writer path is exercised end to end by the
 // LD_PRELOAD barrier suites; this lets a single-process test pause at that exact point.
 void reserve_pending_row(const fs::path& db, const vcr::platform::FileStat& tmp_st,
-                         const std::string& target, const std::string& tmp)
+                         const std::string& target, const std::string& tmp, std::int64_t reservation = 7)
 {
     sqlite3* conn = nullptr;
     require(sqlite3_open_v2(db.string().c_str(), &conn, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "open log");
@@ -61,12 +61,13 @@ void reserve_pending_row(const fs::path& db, const vcr::platform::FileStat& tmp_
     sqlite3_stmt* st = nullptr;
     require(sqlite3_prepare_v2(conn,
         "INSERT OR REPLACE INTO pub_inodes(device,inode,size,mtime_s,mtime_ns,ctime_s,ctime_ns,pub_seq,target,tmp,token) "
-        "VALUES(?,?,?,0,0,0,0,0,?,?,7)", -1, &st, nullptr) == SQLITE_OK, "prepare pending row");
+        "VALUES(?,?,?,0,0,0,0,0,?,?,?)", -1, &st, nullptr) == SQLITE_OK, "prepare pending row");
     sqlite3_bind_int64(st, 1, static_cast<std::int64_t>(tmp_st.device));
     sqlite3_bind_int64(st, 2, static_cast<std::int64_t>(tmp_st.inode));
     sqlite3_bind_int64(st, 3, tmp_st.size);
     sqlite3_bind_text(st, 4, target.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st, 5, tmp.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 6, reservation);
     const int rc = sqlite3_step(st);
     sqlite3_finalize(st);
     sqlite3_close(conn);
@@ -1508,6 +1509,30 @@ int main()
                     const auto s3 = reader->snapshot();
                     require(s3.generation != s1.generation && s3.state.seq == s1.state.seq + 1,
                             "a publication after the snapshot changes generation and sequence");
+                }
+
+                // A file seen at its pending target is pre-existing only while its reservation
+                // owns the inode: after an eviction a later publication can reuse the inode with
+                // the same size, and its new reservation makes it post-snapshot.
+                {
+                    const auto c8 = (p81_layer / "8").string();
+                    vcr::DiskCache dc(p81_root.string(), -1);
+                    vcr::AtomicFile staged(c8);
+                    staged.write(four.data(), four.size());
+                    vcr::platform::FileStat pre{}, now{};
+                    require(vcr::platform::fstat(staged.fd(), pre) == 0, "staged fstat");
+                    reserve_pending_row(dc.db_path(), pre, c8, staged.temporary_path(), 11);
+                    require(staged.publish(false, &now), "staged publish");
+                    const auto snap = read_snapshot(p81_layer, dc.db_path());
+                    require(snap.preexisting_inflight.size() == 1, "renamed pending file seen at the snapshot");
+                    require(!vcr::disk_entry_published_after(p81_layer.string(), now, "", "", false, snap),
+                            "a file seen at its pending target is pre-existing");
+                    dc.write((p81_layer / "9").string(), four.data(), four.size());
+                    require(!vcr::disk_entry_published_after(p81_layer.string(), now, "", "", false, snap),
+                            "other publications after the snapshot leave it pre-existing");
+                    reserve_pending_row(dc.db_path(), now, c8, c8 + ".tmp.reuse", 12);
+                    require(vcr::disk_entry_published_after(p81_layer.string(), now, "", "", false, snap),
+                            "a later publication reusing its inode is post-snapshot");
                 }
 
                 // Identity-less files (inode 0): delayed records of other bytes never replace the
