@@ -1115,21 +1115,26 @@ public:
         return std::nullopt;
     }
 
-    // Whether `st` is the file the log names as publication (epoch, seq): provenance a writer
-    // recorded for that publication describes this file, not an earlier or later one that had
-    // the same identity (an inode reused within one timestamp tick). Records without a log
-    // sequence (written without one) and files without an identity cannot be checked: true.
+    // Whether provenance recorded for publication (epoch, seq) may be used for `st`: false only
+    // when the log shows that `st` is another publication (its inode's row names another
+    // sequence of the same log, or no longer describes the file): an earlier or later file that
+    // had the same identity (an inode reused within one timestamp tick). A record states which
+    // revision holds the bytes it hashed (or a missing chunk), so using one of another
+    // publication can at worst fail a read closed ("shard changed"); this check spares reads that
+    // error. Whatever the log cannot tell (no sequence, no identity, log unreadable or replaced,
+    // row trimmed) is left to the record's ordering: true.
     bool is_publication(const platform::FileStat& st, std::uint64_t epoch, std::uint64_t seq)
     {
         if (st.inode == 0 || epoch == 0 || seq == 0)
             return true;
         std::lock_guard lock(mutex_);
         if (!ensure_open_locked(true))
-            return false;
+            return true;
         Row row{};
         State cur{};
-        return lookup_locked(st, row, cur) && cur.epoch_id == epoch && row.found && row.seq == seq &&
-               row.describes(st);
+        if (!lookup_locked(st, row, cur) || cur.epoch_id != epoch || !row.found)
+            return true;
+        return row.seq == seq && row.describes(st);
     }
 
     // Whether `st`, seen at its pending target during the snapshot under reservation `token`,

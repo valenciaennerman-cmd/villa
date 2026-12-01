@@ -938,9 +938,9 @@ inline void record_disk_provenance(const std::string& layer_root, const platform
                            provenance, has_content_hash, content_hash, free_space_ok);
 }
 
-// is_publication(st, epoch, seq): whether the layer's publication log names `st` as that
-// publication (SqlitePubReader::is_publication). A record whose publication it does not name
-// describes an earlier or later file that shared `st`'s identity, and is not returned.
+// is_publication(st, epoch, seq): false when the layer's publication log shows that `st` is
+// not that publication (SqlitePubReader::is_publication); such a record describes an earlier or
+// later file that shared `st`'s identity and is not returned.
 using PublicationCheck = std::function<bool(const platform::FileStat&, std::uint64_t, std::uint64_t)>;
 
 inline ProvenancePtr lookup_disk_provenance(const std::string& layer_root, const platform::FileStat& st,
